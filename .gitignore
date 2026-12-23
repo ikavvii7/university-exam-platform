@@ -1,0 +1,19 @@
+# Environment files & secrets
+.env
+.env.*
+!.env.example
+*.env
+
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+target/
+*.exe
+server-api/bin/
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db

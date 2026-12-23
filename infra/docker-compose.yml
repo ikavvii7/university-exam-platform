@@ -1,0 +1,72 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: exam_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-exam_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-exam_admin}
+      POSTGRES_DB: ${POSTGRES_DB:-exam_platform}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-exam_admin} -d ${POSTGRES_DB:-exam_platform}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+  
+  redis:
+    image: redis:7-alpine
+    container_name: exam_redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes --maxmemory 1gb --maxmemory-policy allkeys-lru --requirepass ${EXAM_REDIS_PASSWORD:-StrongRedisPass2026}
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"${EXAM_REDIS_PASSWORD:-StrongRedisPass2026}\" ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  judge0-server:
+    image: judge0/judge0:1.13.1
+    container_name: judge0_server
+    volumes:
+      - ./judge0.conf:/judge0.conf:ro
+    ports:
+      - "127.0.0.1:2358:2358"
+    privileged: true
+    restart: unless-stopped
+    depends_on:
+      - judge0-db
+      - judge0-redis
+
+  judge0-workers:
+    image: judge0/judge0:1.13.1
+    command: ["./scripts/workers"]
+    volumes:
+      - ./judge0.conf:/judge0.conf:ro
+    privileged: true
+    restart: unless-stopped
+    depends_on:
+      - judge0-server
+
+  judge0-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${JUDGE0_DB_USER:-judge0}
+      POSTGRES_PASSWORD: ${JUDGE0_DB_PASSWORD:-judge0_password}
+      POSTGRES_DB: ${JUDGE0_DB_NAME:-judge0}
+    volumes:
+      - judge0_pg:/var/lib/postgresql/data
+  
+  judge0-redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes --requirepass ${JUDGE0_REDIS_PASSWORD:-StrongRedisPass2026}
+
+volumes:
+  pg_data:
+  judge0_pg:
