@@ -87,6 +87,7 @@ export interface ExamPreviewResponse {
 
 export interface LoginResponse {
   session_id: string;
+  session_token?: string;
   exam_id: string;
   exam_code: string;
   exam_title: string;

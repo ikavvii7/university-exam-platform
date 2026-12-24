@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { AlertCircle, ArrowLeft, ArrowRight, Clock, ShieldCheck } from "lucide-react";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { previewExam, studentLogin } from "./api";
 import { MarkdownText } from "./components/MarkdownText";
 import { StudentExamView } from "./components/StudentExamView";
@@ -15,10 +15,27 @@ function formatWindow(iso: string | null): string {
 
 export default function App() {
   const [windowsUser, setWindowsUser] = useState("");
-  const [examCode, setExamCode] = useState("");
-  const [rollNumber, setRollNumber] = useState("");
+  const [examCode, setExamCode] = useState(() => {
+    try {
+      return sessionStorage.getItem("uep_last_exam_code") || "";
+    } catch {
+      return "";
+    }
+  });
+  const [rollNumber, setRollNumber] = useState(() => {
+    try {
+      return sessionStorage.getItem("uep_last_roll") || "";
+    } catch {
+      return "";
+    }
+  });
+  const [fieldErrors, setFieldErrors] = useState<{ examCode?: string; rollNumber?: string }>({});
+  const [touched, setTouched] = useState<{ examCode?: boolean; rollNumber?: boolean }>({});
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+
+  const examCodeRef = useRef<HTMLInputElement | null>(null);
+  const rollNumberRef = useRef<HTMLInputElement | null>(null);
 
   const [preview, setPreview] = useState<ExamPreviewResponse | null>(null);
   const [ackRules, setAckRules] = useState(false);
@@ -30,6 +47,15 @@ export default function App() {
     document.addEventListener("contextmenu", preventContext);
     return () => document.removeEventListener("contextmenu", preventContext);
   }, []);
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem("uep_last_exam_code", examCode);
+      sessionStorage.setItem("uep_last_roll", rollNumber);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [examCode, rollNumber]);
 
   if (session) {
     return (
@@ -46,9 +72,27 @@ export default function App() {
     );
   }
 
+  function validateFields(codeVal = examCode, rollVal = rollNumber) {
+    const next: { examCode?: string; rollNumber?: string } = {};
+    if (!codeVal.trim()) next.examCode = "Enter the exam code provided by your instructor.";
+    if (!rollVal.trim()) next.rollNumber = "Enter your university roll number.";
+    return next;
+  }
+
   async function handlePreview(e: React.FormEvent) {
     e.preventDefault();
     setError("");
+    const errs = validateFields();
+    setTouched({ examCode: true, rollNumber: true });
+    setFieldErrors(errs);
+    if (errs.examCode) {
+      examCodeRef.current?.focus();
+      return;
+    }
+    if (errs.rollNumber) {
+      rollNumberRef.current?.focus();
+      return;
+    }
     setLoading(true);
     try {
       const data = await previewExam({
@@ -124,12 +168,12 @@ export default function App() {
       <div className="center-screen">
         <div className="lobby-card">
           <div className="lobby-header">
-            <div>
+            <div style={{ minWidth: 0 }}>
               <div className="brand-label">
                 Assessment Overview · <span className="mono">{preview.exam_code || preview.exam_id.slice(0, 8)}</span>
               </div>
-              <h1>{preview.exam_title}</h1>
-              <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 8 }}>
+              <h1 style={{ overflowWrap: "anywhere" }}>{preview.exam_title}</h1>
+              <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, marginTop: 8 }}>
                 <span className={stateTagClass}>{preview.schedule_state}</span>
                 <span className={preview.is_graded ? "tag tag-danger" : "tag tag-accent"}>
                   {preview.is_graded ? "Graded" : "Practice"}
@@ -207,14 +251,14 @@ export default function App() {
             </ul>
 
             {(blockedReason || error) && (
-              <div className="alert alert-danger" style={{ marginTop: 16, marginBottom: 0 }}>
+              <div className="alert alert-danger" role="alert" style={{ marginTop: 16, marginBottom: 0 }}>
                 <AlertCircle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
                 <span>{error || blockedReason}</span>
               </div>
             )}
 
             {isResuming && !blockedReason && (
-              <div className="alert alert-warning" style={{ marginTop: 16, marginBottom: 0 }}>
+              <div className="alert alert-warning" role="status" style={{ marginTop: 16, marginBottom: 0 }}>
                 <ShieldCheck size={15} style={{ flexShrink: 0, marginTop: 1 }} />
                 <span>
                   Active session found
@@ -238,6 +282,7 @@ export default function App() {
             <button
               type="button"
               className="btn btn-success btn-lg"
+              aria-busy={loading}
               disabled={loading || Boolean(blockedReason) || !ackRules}
               onClick={() => void handleStartExam()}
             >
@@ -253,7 +298,7 @@ export default function App() {
   // ---------- Sign In Screen ----------
   return (
     <div className="center-screen">
-      <form className="auth-card" onSubmit={handlePreview}>
+      <form className="auth-card" onSubmit={handlePreview} noValidate>
         <div className="brand-label">University Assessment Portal</div>
         <h1>Candidate Sign In</h1>
         <p className="auth-subtitle">Enter the assessment code provided by your instructor.</p>
@@ -266,36 +311,68 @@ export default function App() {
         <div className="field">
           <label htmlFor="exam-code">Exam Code</label>
           <input
+            ref={examCodeRef}
             id="exam-code"
             className="input mono"
             placeholder="e.g., K7M-4P2"
             value={examCode}
-            onChange={(e) => setExamCode(e.target.value)}
+            aria-invalid={Boolean(touched.examCode && fieldErrors.examCode)}
+            aria-describedby={touched.examCode && fieldErrors.examCode ? "exam-code-error" : undefined}
+            onChange={(e) => {
+              const val = e.target.value;
+              setExamCode(val);
+              if (touched.examCode) setFieldErrors(validateFields(val, rollNumber));
+            }}
+            onBlur={() => {
+              setTouched((t) => ({ ...t, examCode: true }));
+              setFieldErrors(validateFields(examCode, rollNumber));
+            }}
             autoFocus
             required
           />
+          {touched.examCode && fieldErrors.examCode && (
+            <div id="exam-code-error" className="field-error" role="alert">
+              {fieldErrors.examCode}
+            </div>
+          )}
         </div>
 
         <div className="field">
           <label htmlFor="roll-number">Roll Number</label>
           <input
+            ref={rollNumberRef}
             id="roll-number"
             className="input"
             placeholder="e.g., 25MX114"
             value={rollNumber}
-            onChange={(e) => setRollNumber(e.target.value)}
+            aria-invalid={Boolean(touched.rollNumber && fieldErrors.rollNumber)}
+            aria-describedby={touched.rollNumber && fieldErrors.rollNumber ? "roll-number-error" : undefined}
+            onChange={(e) => {
+              const val = e.target.value;
+              setRollNumber(val);
+              if (touched.rollNumber) setFieldErrors(validateFields(examCode, val));
+            }}
+            onBlur={() => {
+              setTouched((t) => ({ ...t, rollNumber: true }));
+              setFieldErrors(validateFields(examCode, rollNumber));
+            }}
             required
           />
+          {touched.rollNumber && fieldErrors.rollNumber && (
+            <div id="roll-number-error" className="field-error" role="alert">
+              {fieldErrors.rollNumber}
+            </div>
+          )}
         </div>
 
         {error && (
-          <div className="alert alert-danger">
+          <div className="alert alert-danger" role="alert">
             <AlertCircle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
             <span>{error}</span>
           </div>
         )}
 
-        <button type="submit" className="btn btn-primary btn-lg btn-full" disabled={loading}>
+        <button type="submit" className="btn btn-primary btn-lg btn-full" aria-busy={loading} disabled={loading}>
           {loading ? "Loading..." : "Continue"}
           <ArrowRight size={14} />
         </button>

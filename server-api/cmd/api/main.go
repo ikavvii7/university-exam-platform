@@ -3,13 +3,16 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -53,6 +56,10 @@ type App struct {
 	DB               *pgxpool.Pool
 	Redis            *redis.Client
 	HTTPClient       *http.Client
+	Judge0HTTPClient *http.Client
+	AIHTTPClient     *http.Client
+	Judge0Breaker    *CircuitBreaker
+	AIBreaker        *CircuitBreaker
 	Judge0URL        string
 	AIProvider       string
 	OpenRouterURL    string
@@ -62,6 +69,7 @@ type App struct {
 	OllamaModel      string
 	KioskUser        string
 	FacultyAPIKey    string
+	CookieSecure     bool
 	AllowedOrigins   map[string]bool
 }
 
@@ -249,14 +257,41 @@ func main() {
 	if facultyAPIKey == "faculty-dev-key" {
 		slog.Warn("using default FACULTY_API_KEY='faculty-dev-key'; set FACULTY_API_KEY in .env for production")
 	}
+	cookieSecure := strings.EqualFold(os.Getenv("COOKIE_SECURE"), "true")
 	allowedOrigins := parseAllowedOrigins(envOrDefault(
 		"CORS_ALLOWED_ORIGINS",
 		"http://localhost:1420,http://127.0.0.1:1420,http://localhost:5173,http://127.0.0.1:5173,http://tauri.localhost,tauri://localhost",
 	))
-	trustProxy := strings.EqualFold(os.Getenv("TRUST_PROXY_HEADERS"), "true")
+
+	if err := validateUpstreamURL(judge0URL, "JUDGE0_URL"); err != nil {
+		slog.Error("invalid upstream configuration", "err", err)
+		os.Exit(1)
+	}
+	if aiProvider == "openrouter" {
+		if err := validateUpstreamURL(openRouterURL, "OPENROUTER_URL"); err != nil {
+			slog.Error("invalid upstream configuration", "err", err)
+			os.Exit(1)
+		}
+	} else {
+		if err := validateUpstreamURL(ollamaURL, "OLLAMA_URL"); err != nil {
+			slog.Error("invalid upstream configuration", "err", err)
+			os.Exit(1)
+		}
+	}
 
 	ctx := context.Background()
-	dbPool, err := pgxpool.New(ctx, dbURL)
+	poolCfg, err := pgxpool.ParseConfig(dbURL)
+	if err != nil {
+		slog.Error("invalid DATABASE_URL", "err", err)
+		os.Exit(1)
+	}
+	poolCfg.MaxConns = 25
+	poolCfg.MinConns = 2
+	poolCfg.MaxConnLifetime = 30 * time.Minute
+	poolCfg.MaxConnIdleTime = 5 * time.Minute
+	poolCfg.HealthCheckPeriod = time.Minute
+
+	dbPool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		slog.Error("db pool creation failed", "err", err)
 		os.Exit(1)
@@ -277,8 +312,14 @@ func main() {
 	cancelPing()
 
 	rdb := redis.NewClient(&redis.Options{
-		Addr:     redisAddr,
-		Password: redisPassword,
+		Addr:         redisAddr,
+		Password:     redisPassword,
+		PoolSize:     20,
+		MinIdleConns: 2,
+		DialTimeout:  3 * time.Second,
+		ReadTimeout:  3 * time.Second,
+		WriteTimeout: 3 * time.Second,
+		MaxRetries:   2,
 	})
 	defer rdb.Close()
 
@@ -288,10 +329,35 @@ func main() {
 	}
 	cancelRedisPing()
 
+	judge0Transport := &http.Transport{
+		MaxIdleConns:        64,
+		MaxIdleConnsPerHost: 32,
+		IdleConnTimeout:     60 * time.Second,
+		DialContext: (&net.Dialer{
+			Timeout:   5 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout: 5 * time.Second,
+	}
+	aiTransport := &http.Transport{
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     60 * time.Second,
+		DialContext: (&net.Dialer{
+			Timeout:   5 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout: 5 * time.Second,
+	}
+
 	app := &App{
 		DB:               dbPool,
 		Redis:            rdb,
-		HTTPClient:       &http.Client{Timeout: 55 * time.Second},
+		HTTPClient:       &http.Client{Timeout: 55 * time.Second, Transport: judge0Transport},
+		Judge0HTTPClient: &http.Client{Timeout: 35 * time.Second, Transport: judge0Transport},
+		AIHTTPClient:     &http.Client{Timeout: 50 * time.Second, Transport: aiTransport},
+		Judge0Breaker:    NewCircuitBreaker("judge0", 5, 20*time.Second, 24),
+		AIBreaker:        NewCircuitBreaker("ai", 4, 25*time.Second, 12),
 		Judge0URL:        judge0URL,
 		AIProvider:       aiProvider,
 		OpenRouterURL:    openRouterURL,
@@ -301,74 +367,167 @@ func main() {
 		OllamaModel:      ollamaModel,
 		KioskUser:        kioskUser,
 		FacultyAPIKey:    facultyAPIKey,
+		CookieSecure:     cookieSecure,
 		AllowedOrigins:   allowedOrigins,
 	}
 
-	r := chi.NewRouter()
-	if trustProxy {
-		r.Use(middleware.RealIP)
-	}
-	r.Use(middleware.Recoverer)
-	r.Use(middleware.Timeout(90 * time.Second))
-	r.Use(app.corsMiddleware)
-
-	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
-	})
-
-	// Student endpoints
-	r.Post("/api/v1/exam/preview", app.handleExamPreview)
-	r.Post("/api/v1/login", app.handleLogin)
-	r.Post("/api/v1/answers/save", app.handleSaveAnswers)
-	r.Post("/api/v1/exam/submit", app.handleSubmitExam)
-	r.Post("/api/v1/code/run", app.handleCodeRun)
-	r.Post("/api/v1/code/run-tests", app.handleRunPublicTests)
-	r.Post("/api/v1/ai/hint", app.handleAIHint)
-
-	// Faculty endpoints (protected by X-Faculty-Key)
-	r.Route("/api/v1/faculty", func(fr chi.Router) {
-		fr.Use(app.requireFaculty)
-		fr.Get("/auth/check", app.handleFacultyAuthCheck)
-		fr.Get("/exams", app.handleFacultyListExams)
-		fr.Post("/exams", app.handleFacultyCreateExam)
-		fr.Put("/exams/{examID}", app.handleFacultyUpdateExam)
-		fr.Delete("/exams/{examID}", app.handleFacultyDeleteExam)
-		fr.Get("/exams/{examID}/questions", app.handleFacultyListQuestions)
-		fr.Post("/exams/{examID}/questions", app.handleFacultyCreateQuestion)
-		fr.Put("/questions/{questionID}", app.handleFacultyUpdateQuestion)
-		fr.Delete("/questions/{questionID}", app.handleFacultyDeleteQuestion)
-		fr.Post("/ai/generate-questions", app.handleFacultyGenerateQuestions)
-		fr.Get("/exams/{examID}/sessions", app.handleFacultyListSessions)
-		fr.Delete("/sessions/{sessionID}", app.handleFacultyUnlockSession)
-		fr.Post("/sessions/{sessionID}/grade", app.handleFacultyGradeSession)
-		fr.Get("/exams/{examID}/audit-logs", app.handleFacultyListAuditLogs)
-	})
+	r := app.buildRouter()
 
 	srv := &http.Server{
 		Addr:              ":" + port,
 		Handler:           r,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      95 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	activeModel := app.OllamaModel
 	if app.AIProvider == "openrouter" {
 		activeModel = app.OpenRouterModel
 	}
-	slog.Info("Exam API listening", "addr", srv.Addr, "ai_provider", app.AIProvider, "ai_model", activeModel)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		slog.Error("server exited with error", "err", err)
-		os.Exit(1)
+
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	workerDone := app.startBackgroundWorker(sigCtx)
+
+	go func() {
+		slog.Info("Exam API listening", "addr", srv.Addr, "ai_provider", app.AIProvider, "ai_model", activeModel)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("server exited with error", "err", err)
+			os.Exit(1)
+		}
+	}()
+
+	<-sigCtx.Done()
+	slog.Info("shutdown signal received; draining connections and background worker")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		slog.Error("graceful shutdown failed", "err", err)
 	}
+	select {
+	case <-workerDone:
+	case <-shutdownCtx.Done():
+		slog.Warn("background worker drain timed out")
+	}
+	slog.Info("server shutdown complete")
+}
+
+func (a *App) buildRouter() http.Handler {
+	r := chi.NewRouter()
+	if strings.EqualFold(os.Getenv("TRUST_PROXY_HEADERS"), "true") {
+		r.Use(middleware.RealIP)
+	}
+	r.Use(securityHeadersMiddleware)
+	r.Use(requestLoggingMiddleware)
+	r.Use(middleware.Recoverer)
+	r.Use(middleware.Timeout(90 * time.Second))
+	r.Use(a.corsMiddleware)
+
+	authLimiter := NewRateLimiter(20, time.Minute)
+	execLimiter := NewRateLimiter(30, time.Minute)
+	aiLimiter := NewRateLimiter(15, time.Minute)
+
+	// Liveness & readiness probes (canonical + legacy aliases)
+	healthHandler := func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	}
+	r.Get("/health", healthHandler)
+	r.Get("/healthz", healthHandler)
+	r.Get("/health/live", healthHandler)
+	r.Get("/ready", a.handleReady)
+	r.Get("/health/ready", a.handleReady)
+
+	// Student endpoints
+	r.With(authLimiter.Middleware("preview")).Post("/api/v1/exam/preview", a.handleExamPreview)
+	r.With(authLimiter.Middleware("login")).Post("/api/v1/login", a.handleLogin)
+	r.Post("/api/v1/answers/save", a.handleSaveAnswers)
+	r.Post("/api/v1/exam/submit", a.handleSubmitExam)
+	r.With(execLimiter.Middleware("code")).Post("/api/v1/code/run", a.handleCodeRun)
+	r.With(execLimiter.Middleware("tests")).Post("/api/v1/code/run-tests", a.handleRunPublicTests)
+	r.With(aiLimiter.Middleware("ai")).Post("/api/v1/ai/hint", a.handleAIHint)
+
+	// Faculty auth endpoints (cookie-based rotating tokens)
+	r.Route("/api/v1/faculty/auth", func(ar chi.Router) {
+		ar.With(authLimiter.Middleware("faculty_login")).Post("/login", a.handleFacultyLogin)
+		ar.Post("/refresh", a.handleFacultyRefresh)
+		ar.Post("/logout", a.handleFacultyLogout)
+	})
+
+	// Protected Faculty endpoints (HttpOnly cookie OR X-Faculty-Key header)
+	r.Route("/api/v1/faculty", func(fr chi.Router) {
+		fr.Use(a.requireFaculty)
+		fr.Get("/auth/check", a.handleFacultyAuthCheck)
+		fr.Get("/exams", a.handleFacultyListExams)
+		fr.Post("/exams", a.handleFacultyCreateExam)
+		fr.Put("/exams/{examID}", a.handleFacultyUpdateExam)
+		fr.Delete("/exams/{examID}", a.handleFacultyDeleteExam)
+		fr.Get("/exams/{examID}/questions", a.handleFacultyListQuestions)
+		fr.Post("/exams/{examID}/questions", a.handleFacultyCreateQuestion)
+		fr.Put("/questions/{questionID}", a.handleFacultyUpdateQuestion)
+		fr.Delete("/questions/{questionID}", a.handleFacultyDeleteQuestion)
+		fr.Post("/ai/generate-questions", a.handleFacultyGenerateQuestions)
+		fr.Get("/exams/{examID}/sessions", a.handleFacultyListSessions)
+		fr.Delete("/sessions/{sessionID}", a.handleFacultyUnlockSession)
+		fr.Post("/sessions/{sessionID}/grade", a.handleFacultyGradeSession)
+		fr.Get("/exams/{examID}/audit-logs", a.handleFacultyListAuditLogs)
+	})
+
+	return r
+}
+
+func (a *App) handleReady(w http.ResponseWriter, r *http.Request) {
+	pingCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	dbStatus := "ok"
+	ready := true
+	if err := a.DB.Ping(pingCtx); err != nil {
+		dbStatus = "unavailable"
+		ready = false
+	}
+	redisStatus := "ok"
+	if a.Redis != nil {
+		if err := a.Redis.Ping(pingCtx).Err(); err != nil {
+			redisStatus = "degraded"
+		}
+	}
+	code := http.StatusOK
+	status := "ready"
+	if !ready {
+		code = http.StatusServiceUnavailable
+		status = "not_ready"
+	}
+	judge0Breaker := "disabled"
+	if a.Judge0Breaker != nil {
+		judge0Breaker = a.Judge0Breaker.State()
+	}
+	aiBreaker := "disabled"
+	if a.AIBreaker != nil {
+		aiBreaker = a.AIBreaker.State()
+	}
+	writeJSON(w, code, map[string]any{
+		"status": status,
+		"db":     dbStatus,
+		"redis":  redisStatus,
+		"breakers": map[string]string{
+			"judge0": judge0Breaker,
+			"ai":     aiBreaker,
+		},
+	})
 }
 
 func (a *App) corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
-		if origin != "" && (a.AllowedOrigins["*"] || a.AllowedOrigins[origin]) {
+		if origin != "" && a.AllowedOrigins[origin] {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
 			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Faculty-Key")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Faculty-Key, Idempotency-Key, If-Match, X-Request-ID")
+			w.Header().Set("Access-Control-Expose-Headers", "X-Request-ID, ETag, X-Idempotent-Replay")
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -455,21 +614,38 @@ func isLanguageAllowedForExam(allowed []int, langID int) bool {
 	return false
 }
 
-func (a *App) loadActiveSession(ctx context.Context, sessionID, clientIP string) (*activeSession, error) {
+func (a *App) loadActiveSession(ctx context.Context, sessionID, bearerToken, clientIP string) (*activeSession, error) {
 	var s activeSession
+	var storedHash *string
+	var tokenExp *time.Time
 	err := a.DB.QueryRow(ctx, `
-		select s.id, s.exam_id, e.is_graded, e.duration_minutes, e.max_ai_prompts, s.ai_prompts_used, s.started_at, e.ends_at, e.allowed_language_ids
+		select s.id, s.exam_id, e.is_graded, e.duration_minutes, e.max_ai_prompts,
+		       s.ai_prompts_used, s.started_at, e.ends_at, e.allowed_language_ids,
+		       s.session_token_hash, s.token_expires_at
 		from exam_sessions s
 		join exams e on e.id = s.exam_id
 		where s.id = $1::uuid
 		  and s.client_ip = $2::inet
 		  and s.status = 'IN_PROGRESS'
 	`, sessionID, clientIP).Scan(
-		&s.ID, &s.ExamID, &s.IsGraded, &s.DurationMinutes, &s.MaxAIPrompts, &s.AIPromptsUsed, &s.StartedAt, &s.ExamEndsAt, &s.AllowedLanguageIDs,
+		&s.ID, &s.ExamID, &s.IsGraded, &s.DurationMinutes, &s.MaxAIPrompts,
+		&s.AIPromptsUsed, &s.StartedAt, &s.ExamEndsAt, &s.AllowedLanguageIDs,
+		&storedHash, &tokenExp,
 	)
 	if err != nil {
 		return nil, err
 	}
+	// Strictly require valid bearer token when a token hash is bound to the session (constant-time compare).
+	if storedHash != nil && *storedHash != "" {
+		if bearerToken == "" || subtle.ConstantTimeCompare([]byte(hashToken(bearerToken)), []byte(*storedHash)) != 1 {
+			return nil, errUnauthorizedSession
+		}
+		if tokenExp != nil && time.Now().After(*tokenExp) {
+			return nil, errUnauthorizedSession
+		}
+	}
 	s.AllowedLanguageIDs = normalizeAllowedLanguages(s.AllowedLanguageIDs)
 	return &s, nil
 }
+
+var errUnauthorizedSession = errors.New("unauthorized session token")

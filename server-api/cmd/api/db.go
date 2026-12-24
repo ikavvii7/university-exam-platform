@@ -79,7 +79,72 @@ func ensureSchema(ctx context.Context, db *pgxpool.Pool) error {
 		alter table exam_sessions add column if not exists score numeric(8,2);
 		alter table exam_sessions add column if not exists max_score numeric(8,2);
 		alter table exam_sessions add column if not exists submitted_at timestamptz;
+		alter table exam_sessions add column if not exists version int not null default 1;
+		alter table exam_sessions add column if not exists session_token_hash varchar(64);
+		alter table exam_sessions add column if not exists token_expires_at timestamptz;
 		create index if not exists idx_exam_sessions_exam on exam_sessions(exam_id);
+		create index if not exists idx_exam_sessions_exam_updated on exam_sessions(exam_id, updated_at desc, id desc);
+
+		do $$
+		begin
+			if not exists (select 1 from pg_constraint where conname = 'exams_time_window_chk') then
+				alter table exams add constraint exams_time_window_chk check (starts_at is null or ends_at is null or ends_at > starts_at);
+			end if;
+			if not exists (select 1 from pg_constraint where conname = 'exam_sessions_version_chk') then
+				alter table exam_sessions add constraint exam_sessions_version_chk check (version > 0);
+			end if;
+		end $$;
+
+		create table if not exists faculty_sessions (
+			id uuid primary key default gen_random_uuid(),
+			access_token_hash varchar(64) not null unique,
+			refresh_token_hash varchar(64) not null unique,
+			access_expires_at timestamptz not null,
+			refresh_expires_at timestamptz not null,
+			revoked_at timestamptz,
+			client_ip inet,
+			user_agent text not null default '',
+			created_at timestamptz not null default now(),
+			updated_at timestamptz not null default now()
+		);
+		create index if not exists idx_faculty_sessions_cleanup on faculty_sessions(revoked_at, refresh_expires_at);
+
+		create table if not exists faculty_audit_logs (
+			id bigserial primary key,
+			actor varchar(64) not null,
+			action varchar(64) not null,
+			target_type varchar(32) not null,
+			target_id varchar(64) not null default '',
+			before_state jsonb,
+			after_state jsonb,
+			client_ip inet,
+			request_id varchar(64) not null default '',
+			created_at timestamptz not null default now()
+		);
+		create index if not exists idx_faculty_audit_target on faculty_audit_logs(target_type, target_id, created_at desc);
+
+		create table if not exists outbox_events (
+			id bigserial primary key,
+			event_type varchar(64) not null,
+			aggregate_id varchar(64) not null,
+			payload jsonb not null,
+			status varchar(20) not null default 'PENDING' check (status in ('PENDING', 'DELIVERED', 'DEAD_LETTER')),
+			attempts int not null default 0 check (attempts >= 0),
+			last_error text not null default '',
+			next_attempt_at timestamptz not null default now(),
+			processed_at timestamptz,
+			created_at timestamptz not null default now()
+		);
+		create index if not exists idx_outbox_pending on outbox_events(status, next_attempt_at, id) where status = 'PENDING';
+
+		create table if not exists idempotency_keys (
+			key varchar(128) primary key,
+			endpoint varchar(64) not null,
+			status_code int not null,
+			response_body jsonb not null,
+			created_at timestamptz not null default now()
+		);
+		create index if not exists idx_idempotency_created on idempotency_keys(created_at);
 
 		create table if not exists submission_results (
 			id uuid primary key default gen_random_uuid(),
@@ -100,6 +165,7 @@ func ensureSchema(ctx context.Context, db *pgxpool.Pool) error {
 
 		alter table ai_audit_logs add column if not exists question_id uuid references questions(id) on delete set null;
 		create index if not exists idx_ai_audit_logs_session on ai_audit_logs(session_id, id);
+		create index if not exists idx_ai_audit_logs_question on ai_audit_logs(question_id);
 	`
 	if _, err := db.Exec(ctx, ddl); err != nil {
 		return err

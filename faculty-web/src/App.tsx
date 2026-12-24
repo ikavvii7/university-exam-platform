@@ -17,16 +17,19 @@ import {
   Radio,
   RefreshCw,
   Save,
+  Search,
   Settings,
   ShieldAlert,
   Sparkles,
   Table,
   Trash2,
   Users,
-  X,
 } from "lucide-react";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  facultyAuthLogin,
+  facultyAuthLogout,
+  facultyCheckSession,
   facultyCreateExam,
   facultyCreateQuestion,
   facultyDeleteExam,
@@ -40,11 +43,14 @@ import {
   facultyUnlockSession,
   facultyUpdateExam,
   facultyUpdateQuestion,
-  verifyFacultyKey,
   type QuestionPayload,
 } from "./api";
+import { CommandPalette, type CommandItem } from "./components/CommandPalette";
 import { MarkdownText } from "./components/MarkdownText";
+import { Modal } from "./components/Modal";
+import { QuestionListSkeleton, SidebarSkeleton, TableSkeleton } from "./components/Skeletons";
 import { SplitHandle } from "./components/SplitHandle";
+import { ToastStack, type ToastItem } from "./components/Toast";
 import {
   formatDateTime,
   LANGUAGES,
@@ -63,7 +69,7 @@ import {
 type FacultyTab = "questions" | "settings" | "submissions" | "audit";
 type StudioSubTab = "markdown" | "starter" | "cases";
 
-const FACULTY_KEY_STORAGE = "exam_platform_faculty_key";
+const PAGE_SIZE = 50;
 
 function toLocalDatetimeInput(iso: string | null): string {
   if (!iso) return "";
@@ -148,31 +154,87 @@ function statusTagClass(status: string): string {
   }
 }
 
+const PREFS_KEY = "uep_faculty_prefs_v1";
+const DRAFT_KEY_PREFIX = "uep_faculty_qdraft_v1:";
+
+function readInitialURLState(): { exam: string | null; tab: FacultyTab; q: string } {
+  try {
+    const sp = new URLSearchParams(window.location.search);
+    const t = sp.get("tab");
+    const tab: FacultyTab =
+      t === "settings" || t === "submissions" || t === "audit" || t === "questions" ? t : "questions";
+    return { exam: sp.get("exam"), tab, q: sp.get("q") || "" };
+  } catch {
+    return { exam: null, tab: "questions", q: "" };
+  }
+}
+
+function readLayoutPrefs() {
+  try {
+    const raw = localStorage.getItem(PREFS_KEY);
+    if (!raw) return {};
+    return JSON.parse(raw) as Partial<{
+      sidebarWidth: number;
+      sidebarCollapsed: boolean;
+      previewWidth: number;
+      showPreview: boolean;
+      liveEnabled: boolean;
+    }>;
+  } catch {
+    return {};
+  }
+}
+
 export default function App() {
-  const [facultyKey, setFacultyKey] = useState(() => sessionStorage.getItem(FACULTY_KEY_STORAGE) || "");
+  const [initialURL] = useState(readInitialURLState);
+  const [initialPrefs] = useState(readLayoutPrefs);
+
   const [keyInput, setKeyInput] = useState("");
   const [authed, setAuthed] = useState(false);
   const [authError, setAuthError] = useState("");
-  const [checkingAuth, setCheckingAuth] = useState(false);
+  const [checkingAuth, setCheckingAuth] = useState(true);
+  const [reauthOpen, setReauthOpen] = useState(false);
+  const [reauthKey, setReauthKey] = useState("");
+  const [reauthError, setReauthError] = useState("");
+  const [reauthing, setReauthing] = useState(false);
 
-  // Flexible layout state
-  const [sidebarWidth, setSidebarWidth] = useState(250);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [previewWidth, setPreviewWidth] = useState(380);
-  const [showPreview, setShowPreview] = useState(true);
+  // Flexible layout state (persisted to localStorage)
+  const [sidebarWidth, setSidebarWidth] = useState(initialPrefs.sidebarWidth ?? 250);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(initialPrefs.sidebarCollapsed ?? false);
+  const [previewWidth, setPreviewWidth] = useState(initialPrefs.previewWidth ?? 380);
+  const [showPreview, setShowPreview] = useState(initialPrefs.showPreview ?? true);
 
   // Live refresh state
-  const [liveEnabled, setLiveEnabled] = useState(true);
+  const [liveEnabled, setLiveEnabled] = useState(initialPrefs.liveEnabled ?? true);
   const [lastSync, setLastSync] = useState<string>("");
+  const [loadingExams, setLoadingExams] = useState(false);
+  const [loadingQuestions, setLoadingQuestions] = useState(false);
+  const [loadingLive, setLoadingLive] = useState(false);
+  const [staleLive, setStaleLive] = useState(false);
+  const [examsError, setExamsError] = useState("");
+  const [questionsError, setQuestionsError] = useState("");
+  const [liveError, setLiveError] = useState("");
 
   const [exams, setExams] = useState<ExamSummary[]>([]);
-  const [selectedExamId, setSelectedExamId] = useState<string | null>(null);
-  const [tab, setTab] = useState<FacultyTab>("questions");
+  const [selectedExamId, setSelectedExamId] = useState<string | null>(initialURL.exam);
+  const [tab, setTab] = useState<FacultyTab>(initialURL.tab);
 
   const [questions, setQuestions] = useState<Question[]>([]);
   const [sessions, setSessions] = useState<FacultySession[]>([]);
+  const [sessionsTotal, setSessionsTotal] = useState(0);
+  const [sessionsOffset, setSessionsOffset] = useState(0);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
-  const [auditFilter, setAuditFilter] = useState("");
+  const [auditTotal, setAuditTotal] = useState(0);
+  const [auditOffset, setAuditOffset] = useState(0);
+  const [auditFilter, setAuditFilter] = useState(initialURL.q);
+  const [debouncedAuditQuery, setDebouncedAuditQuery] = useState(initialURL.q);
+
+  // Command palette & high-stakes delete modal
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [deleteExamModalOpen, setDeleteExamModalOpen] = useState(false);
+  const [deleteConfirmText, setDeleteConfirmText] = useState("");
+  const [deletingExam, setDeletingExam] = useState(false);
+  const pendingDeletesRef = useRef<Map<string, number>>(new Map());
 
   // Inline Markdown Question Studio state
   const [selectedQId, setSelectedQId] = useState<string | "NEW" | null>(null);
@@ -182,9 +244,24 @@ export default function App() {
   const [savingQuestion, setSavingQuestion] = useState(false);
   const mdRef = useRef<HTMLTextAreaElement | null>(null);
 
-  const [banner, setBanner] = useState<{ type: "success" | "danger"; text: string } | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const toastIdRef = useRef(1);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [settingsDirty, setSettingsDirty] = useState(false);
+  const [pendingNav, setPendingNav] = useState<{ label: string; run: () => void } | null>(null);
 
+  // Form validation refs & errors
+  const facultyKeyRef = useRef<HTMLInputElement | null>(null);
+  const [authTouched, setAuthTouched] = useState(false);
+  const newExamTitleRef = useRef<HTMLInputElement | null>(null);
+  const [newExamTitleError, setNewExamTitleError] = useState("");
+  const [newExamTouched, setNewExamTouched] = useState(false);
+  const editExamTitleRef = useRef<HTMLInputElement | null>(null);
+  const [editExamTitleError, setEditExamTitleError] = useState("");
+  const [editExamTouched, setEditExamTouched] = useState(false);
+
+  const [savingExam, setSavingExam] = useState(false);
+  const [creatingExam, setCreatingExam] = useState(false);
   const [showNewExamModal, setShowNewExamModal] = useState(false);
   const [newExam, setNewExam] = useState({
     code: "",
@@ -233,64 +310,129 @@ export default function App() {
 
   const selectedExam = exams.find((e) => e.id === selectedExamId) || null;
 
-  const flash = useCallback((type: "success" | "danger", text: string) => {
-    setBanner({ type, text });
-    window.setTimeout(() => setBanner((b) => (b?.text === text ? null : b)), 3500);
+  const flash = useCallback(
+    (
+      type: "success" | "danger" | "warning",
+      message: string,
+      opts?: { durationMs?: number; actionLabel?: string; onAction?: () => void },
+    ) => {
+      const id = toastIdRef.current++;
+      const duration = opts?.durationMs ?? 4000;
+      // Strict notification hygiene: never stack more than 3 toasts at once.
+      setToasts((prev) => [
+        ...prev.slice(-2),
+        { id, type, message, actionLabel: opts?.actionLabel, onAction: opts?.onAction },
+      ]);
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, duration);
+    },
+    [],
+  );
+
+  const dismissToast = useCallback((id: number) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  const refreshExams = useCallback(async (key: string, preserve = true) => {
-    const list = await facultyListExams(key);
-    setExams(list);
-    setSelectedExamId((prev) => {
-      if (list.length === 0) return null;
-      if (preserve && prev && list.some((e) => e.id === prev)) return prev;
-      return list[0].id;
-    });
-    setLastSync(new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }));
-  }, []);
-
-  const refreshLiveData = useCallback(async (key: string, examId: string) => {
-    const [ss, logs] = await Promise.all([
-      facultyListSessions(key, examId),
-      facultyListAuditLogs(key, examId),
-    ]);
-    setSessions(ss);
-    setAuditLogs(logs);
-    setLastSync(new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }));
-  }, []);
-
-  const loadQuestions = useCallback(async (key: string, examId: string) => {
-    const qs = await facultyListQuestions(key, examId);
-    setQuestions(qs);
-    if (qs.length > 0) {
-      setSelectedQId(qs[0].id);
-      setQDraft(questionToPayload(qs[0]));
-      setQDirty(false);
-    } else {
-      setSelectedQId(null);
-      setQDraft(emptyQuestionDraft(1));
-      setQDirty(false);
+  const refreshExams = useCallback(async (preserve = true, background = false) => {
+    if (!background) setLoadingExams(true);
+    try {
+      const list = await facultyListExams();
+      setExams(list);
+      setExamsError("");
+      setStaleLive(false);
+      setSelectedExamId((prev) => {
+        if (list.length === 0) return null;
+        if (preserve && prev && list.some((e) => e.id === prev)) return prev;
+        return list[0].id;
+      });
+      setLastSync(new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }));
+    } catch (err: any) {
+      if (background) {
+        setStaleLive(true);
+      } else {
+        setExamsError(err.message || "Failed to load assessments.");
+      }
+    } finally {
+      if (!background) setLoadingExams(false);
     }
   }, []);
 
-  // Verify saved key on mount
+  const refreshLiveData = useCallback(
+    async (
+      examId: string,
+      sOff = sessionsOffset,
+      aOff = auditOffset,
+      aQuery = debouncedAuditQuery,
+      background = false,
+    ) => {
+      if (!background) setLoadingLive(true);
+      try {
+        const [ss, logs] = await Promise.all([
+          facultyListSessions(examId, { limit: PAGE_SIZE, offset: sOff }),
+          facultyListAuditLogs(examId, { limit: PAGE_SIZE, offset: aOff, q: aQuery }),
+        ]);
+        setSessions(ss.items);
+        setSessionsTotal(ss.total);
+        setAuditLogs(logs.items);
+        setAuditTotal(logs.total);
+        setLiveError("");
+        setStaleLive(false);
+        setLastSync(new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }));
+      } catch (err: any) {
+        if (background) {
+          setStaleLive(true);
+        } else {
+          setLiveError(err.message || "Failed to load live data.");
+        }
+      } finally {
+        if (!background) setLoadingLive(false);
+      }
+    },
+    [sessionsOffset, auditOffset, debouncedAuditQuery],
+  );
+
+  const loadQuestions = useCallback(async (examId: string) => {
+    setLoadingQuestions(true);
+    try {
+      const qs = await facultyListQuestions(examId);
+      setQuestions(qs);
+      setQuestionsError("");
+      if (qs.length > 0) {
+        setSelectedQId(qs[0].id);
+        setQDraft(questionToPayload(qs[0]));
+        setQDirty(false);
+      } else {
+        setSelectedQId(null);
+        setQDraft(emptyQuestionDraft(1));
+        setQDirty(false);
+      }
+    } catch (err: any) {
+      setQuestionsError(err.message || "Failed to load questions.");
+    } finally {
+      setLoadingQuestions(false);
+    }
+  }, []);
+
+  // Debounce audit log search input (250ms) and reset to page 1.
   useEffect(() => {
-    if (!facultyKey) return;
+    const timer = window.setTimeout(() => {
+      setDebouncedAuditQuery(auditFilter);
+      setAuditOffset(0);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [auditFilter]);
+
+  // Check existing HttpOnly cookie session on mount (auto-refreshes if needed).
+  useEffect(() => {
     let cancelled = false;
-    setCheckingAuth(true);
-    verifyFacultyKey(facultyKey)
+    facultyCheckSession()
       .then((ok) => {
         if (cancelled) return;
         if (ok) {
           setAuthed(true);
-          void refreshExams(facultyKey, false);
-        } else {
-          sessionStorage.removeItem(FACULTY_KEY_STORAGE);
-          setFacultyKey("");
+          void refreshExams(false);
         }
-      })
-      .catch(() => {
-        if (!cancelled) setAuthError("Unable to reach backend API.");
       })
       .finally(() => {
         if (!cancelled) setCheckingAuth(false);
@@ -298,13 +440,18 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [facultyKey, refreshExams]);
+  }, [refreshExams]);
 
   // Load selected exam details when exam changes
   useEffect(() => {
-    if (!authed || !facultyKey || !selectedExamId) return;
-    void loadQuestions(facultyKey, selectedExamId);
-    void refreshLiveData(facultyKey, selectedExamId);
+    if (!authed || !selectedExamId) return;
+    setSessionsOffset(0);
+    setAuditOffset(0);
+    setSettingsDirty(false);
+    setEditExamTitleError("");
+    setEditExamTouched(false);
+    void loadQuestions(selectedExamId);
+    void refreshLiveData(selectedExamId, 0, 0, debouncedAuditQuery);
     const exam = exams.find((e) => e.id === selectedExamId);
     if (exam) {
       setEditExam({
@@ -322,26 +469,129 @@ export default function App() {
         ends_at: toLocalDatetimeInput(exam.ends_at),
       });
     }
-  }, [authed, facultyKey, selectedExamId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [authed, selectedExamId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Re-fetch paginated sessions/audit logs when offset or debounced search changes.
+  useEffect(() => {
+    if (!authed || !selectedExamId) return;
+    void refreshLiveData(selectedExamId, sessionsOffset, auditOffset, debouncedAuditQuery);
+  }, [authed, selectedExamId, sessionsOffset, auditOffset, debouncedAuditQuery, refreshLiveData]);
 
   // Live 5-second auto-polling for exams KPIs, active sessions, and AI audit logs
   useEffect(() => {
-    if (!authed || !facultyKey || !liveEnabled) return;
+    if (!authed || !liveEnabled) return;
     const id = window.setInterval(() => {
-      void refreshExams(facultyKey, true);
+      void refreshExams(true, true);
       if (selectedExamId) {
-        void refreshLiveData(facultyKey, selectedExamId);
+        void refreshLiveData(selectedExamId, sessionsOffset, auditOffset, debouncedAuditQuery, true);
       }
     }, 5000);
     return () => window.clearInterval(id);
-  }, [authed, facultyKey, selectedExamId, liveEnabled, refreshExams, refreshLiveData]);
+  }, [authed, selectedExamId, liveEnabled, sessionsOffset, auditOffset, debouncedAuditQuery, refreshExams, refreshLiveData]);
 
-  // Implicit Ctrl+S to save current question in studio
+  // Warn before closing/reloading browser tab when there are unsaved changes.
+  useEffect(() => {
+    if (!qDirty && !settingsDirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [qDirty, settingsDirty]);
+
+  // Persist layout & polling preferences across reloads.
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        PREFS_KEY,
+        JSON.stringify({ sidebarWidth, sidebarCollapsed, previewWidth, showPreview, liveEnabled }),
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [sidebarWidth, sidebarCollapsed, previewWidth, showPreview, liveEnabled]);
+
+  // Sync active exam, tab, and search query to URL query parameters.
+  useEffect(() => {
+    if (!authed) return;
+    const sp = new URLSearchParams(window.location.search);
+    if (selectedExamId) sp.set("exam", selectedExamId);
+    else sp.delete("exam");
+    sp.set("tab", tab);
+    if (debouncedAuditQuery.trim()) sp.set("q", debouncedAuditQuery.trim());
+    else sp.delete("q");
+    const next = `${window.location.pathname}?${sp.toString()}`;
+    if (next !== `${window.location.pathname}${window.location.search}`) {
+      window.history.replaceState(null, "", next);
+    }
+  }, [authed, selectedExamId, tab, debouncedAuditQuery]);
+
+  // Auto-persist dirty question drafts so refreshes never destroy in-progress authoring.
+  useEffect(() => {
+    if (!selectedExamId || !selectedQId || !qDirty) return;
+    const timer = window.setTimeout(() => {
+      try {
+        localStorage.setItem(
+          `${DRAFT_KEY_PREFIX}${selectedExamId}:${selectedQId}`,
+          JSON.stringify(qDraft),
+        );
+      } catch {
+        // Ignore storage errors
+      }
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, [selectedExamId, selectedQId, qDraft, qDirty]);
+
+  // Restore draft when switching onto a question that has an unsaved local copy.
+  useEffect(() => {
+    if (!selectedExamId || !selectedQId || qDirty) return;
+    try {
+      const raw = localStorage.getItem(`${DRAFT_KEY_PREFIX}${selectedExamId}:${selectedQId}`);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as QuestionPayload;
+      if (parsed && typeof parsed.title === "string") {
+        setQDraft(parsed);
+        setQDirty(true);
+        flash("warning", "Restored unsaved local draft.", {
+          durationMs: 6000,
+          actionLabel: "Discard",
+          onAction: () => {
+            try {
+              localStorage.removeItem(`${DRAFT_KEY_PREFIX}${selectedExamId}:${selectedQId}`);
+            } catch {}
+            const orig = questions.find((x) => x.id === selectedQId);
+            if (orig) setQDraft(questionToPayload(orig));
+            setQDirty(false);
+          },
+        });
+      }
+    } catch {
+      // Ignore corrupt drafts
+    }
+  }, [selectedExamId, selectedQId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Listen for mid-session 401 expiration and show inline re-auth modal (never wipe unsaved work).
+  useEffect(() => {
+    const onExpired = () => {
+      if (authed) setReauthOpen(true);
+    };
+    window.addEventListener("uep:auth-expired", onExpired);
+    return () => window.removeEventListener("uep:auth-expired", onExpired);
+  }, [authed]);
+
+  // Global Command Palette (Ctrl+K / Cmd+K) and Save (Ctrl+S)
   const saveQuestionRef = useRef<() => Promise<void>>(async () => {});
   useEffect(() => {
-    if (!authed || tab !== "questions") return;
+    if (!authed) return;
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCmdOpen((v) => !v);
+        return;
+      }
+      if (tab === "questions" && mod && e.key.toLowerCase() === "s") {
         e.preventDefault();
         if (selectedQId) void saveQuestionRef.current();
       }
@@ -350,44 +600,88 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [authed, tab, selectedQId]);
 
+  function guardUnsaved(dirty: boolean, label: string, run: () => void) {
+    if (!dirty) {
+      run();
+      return;
+    }
+    setPendingNav({ label, run });
+  }
+
+  async function handleQuickStatusChange(nextStatus: ExamStatus) {
+    if (!selectedExam || selectedExam.status === nextStatus) return;
+    const prevExams = exams;
+    const prevEdit = editExam;
+    // Optimistic update
+    setExams((curr) => curr.map((e) => (e.id === selectedExam.id ? { ...e, status: nextStatus } : e)));
+    setEditExam((curr) => ({ ...curr, status: nextStatus }));
+    try {
+      await facultyUpdateExam(selectedExam.id, {
+        ...editExam,
+        status: nextStatus,
+        starts_at: fromLocalDatetimeInput(editExam.starts_at),
+        ends_at: fromLocalDatetimeInput(editExam.ends_at),
+      });
+      flash("success", `Assessment status updated to ${nextStatus}.`);
+    } catch (err: any) {
+      // Rollback on failure
+      setExams(prevExams);
+      setEditExam(prevEdit);
+      flash("danger", err.message || "Could not update status. Reverted.");
+    }
+  }
+
   async function handleSignIn(e: React.FormEvent) {
     e.preventDefault();
+    setAuthTouched(true);
     setAuthError("");
     const trimmed = keyInput.trim();
-    if (!trimmed) return;
+    if (!trimmed) {
+      setAuthError("Enter your faculty access key.");
+      facultyKeyRef.current?.focus();
+      return;
+    }
     setCheckingAuth(true);
     try {
-      const ok = await verifyFacultyKey(trimmed);
-      if (!ok) {
-        setAuthError("Invalid faculty access key.");
-        return;
-      }
-      sessionStorage.setItem(FACULTY_KEY_STORAGE, trimmed);
-      setFacultyKey(trimmed);
+      await facultyAuthLogin(trimmed);
+      setKeyInput("");
+      setAuthTouched(false);
       setAuthed(true);
-    } catch {
-      setAuthError("Unable to reach backend API.");
+      await refreshExams(false);
+    } catch (err: any) {
+      setAuthError(err.message || "Invalid faculty access key.");
+      facultyKeyRef.current?.focus();
     } finally {
       setCheckingAuth(false);
     }
   }
 
-  function handleSignOut() {
-    sessionStorage.removeItem(FACULTY_KEY_STORAGE);
-    setFacultyKey("");
+  async function handleSignOut() {
+    await facultyAuthLogout();
     setAuthed(false);
     setKeyInput("");
+    setExams([]);
+    setSelectedExamId(null);
   }
 
   async function handleCreateExam(e: React.FormEvent) {
     e.preventDefault();
+    setNewExamTouched(true);
+    if (!newExam.title.trim()) {
+      setNewExamTitleError("Enter a title for this assessment.");
+      newExamTitleRef.current?.focus();
+      return;
+    }
+    setNewExamTitleError("");
+    setCreatingExam(true);
     try {
-      const created = await facultyCreateExam(facultyKey, {
+      const created = await facultyCreateExam({
         ...newExam,
         starts_at: fromLocalDatetimeInput(newExam.starts_at),
         ends_at: fromLocalDatetimeInput(newExam.ends_at),
       });
       setShowNewExamModal(false);
+      setNewExamTouched(false);
       setNewExam({
         code: "",
         title: "",
@@ -400,57 +694,106 @@ export default function App() {
         starts_at: "",
         ends_at: "",
       });
-      await refreshExams(facultyKey, true);
+      await refreshExams(true);
       setSelectedExamId(created.id);
       setTab("questions");
       flash("success", `Created "${created.title}" (${created.code}).`);
     } catch (err: any) {
       flash("danger", err.message || "Failed to create exam");
+    } finally {
+      setCreatingExam(false);
     }
   }
 
   async function handleSaveExamSettings(e: React.FormEvent) {
     e.preventDefault();
     if (!selectedExamId) return;
+    setEditExamTouched(true);
+    if (!editExam.title.trim()) {
+      setEditExamTitleError("Assessment title cannot be empty.");
+      editExamTitleRef.current?.focus();
+      return;
+    }
+    setEditExamTitleError("");
+    setSavingExam(true);
     try {
-      await facultyUpdateExam(facultyKey, selectedExamId, {
+      await facultyUpdateExam(selectedExamId, {
         ...editExam,
         starts_at: fromLocalDatetimeInput(editExam.starts_at),
         ends_at: fromLocalDatetimeInput(editExam.ends_at),
       });
-      await refreshExams(facultyKey, true);
+      setSettingsDirty(false);
+      await refreshExams(true);
       flash("success", "Settings saved.");
     } catch (err: any) {
       flash("danger", err.message || "Failed to update settings");
+    } finally {
+      setSavingExam(false);
     }
   }
 
   async function handleDeleteExam() {
     if (!selectedExam) return;
+    const expected = (selectedExam.code || selectedExam.title).trim();
+    if (deleteConfirmText.trim().toLowerCase() !== expected.toLowerCase() && deleteConfirmText.trim().toLowerCase() !== selectedExam.title.trim().toLowerCase()) {
+      return;
+    }
+    setDeletingExam(true);
     try {
-      await facultyDeleteExam(facultyKey, selectedExam.id);
-      await refreshExams(facultyKey, false);
+      await facultyDeleteExam(selectedExam.id);
+      setDeleteExamModalOpen(false);
+      setDeleteConfirmText("");
+      await refreshExams(false);
       setQuestions([]);
       setSessions([]);
+      setSessionsTotal(0);
       setAuditLogs([]);
+      setAuditTotal(0);
       flash("success", `Deleted "${selectedExam.title}".`);
     } catch (err: any) {
       flash("danger", err.message || "Failed to delete exam");
+    } finally {
+      setDeletingExam(false);
+    }
+  }
+
+  async function handleReauth(e: React.FormEvent) {
+    e.preventDefault();
+    setReauthError("");
+    if (!reauthKey.trim()) {
+      setReauthError("Enter your access key to continue.");
+      return;
+    }
+    setReauthing(true);
+    try {
+      await facultyAuthLogin(reauthKey.trim());
+      setReauthKey("");
+      setReauthOpen(false);
+      flash("success", "Session restored. Your unsaved work is intact.");
+    } catch (err: any) {
+      setReauthError(err.message || "Invalid access key.");
+    } finally {
+      setReauthing(false);
     }
   }
 
   function startNewQuestion(type: QuestionType) {
-    setSelectedQId("NEW");
-    setQDraft(emptyQuestionDraft(questions.length + 1, type));
-    setStudioTab("markdown");
-    setQDirty(true);
+    guardUnsaved(qDirty, "Discard unsaved changes to the current question?", () => {
+      setSelectedQId("NEW");
+      setQDraft(emptyQuestionDraft(questions.length + 1, type));
+      setStudioTab("markdown");
+      setQDirty(true);
+    });
   }
 
   function selectQuestion(q: Question) {
-    setSelectedQId(q.id);
-    setQDraft(questionToPayload(q));
-    setStudioTab("markdown");
-    setQDirty(false);
+    if (q.id === selectedQId) return;
+    guardUnsaved(qDirty, "Discard unsaved changes to the current question?", () => {
+      setSelectedQId(q.id);
+      setQDraft(questionToPayload(q));
+      setStudioTab("markdown");
+      setQDirty(false);
+    });
   }
 
   function patchDraft(patch: Partial<QuestionPayload>) {
@@ -529,18 +872,22 @@ export default function App() {
     try {
       let saved: Question;
       if (selectedQId === "NEW") {
-        saved = await facultyCreateQuestion(facultyKey, selectedExamId, qDraft);
+        saved = await facultyCreateQuestion(selectedExamId, qDraft);
         flash("success", "Question created.");
       } else {
-        saved = await facultyUpdateQuestion(facultyKey, selectedQId, qDraft);
+        saved = await facultyUpdateQuestion(selectedQId, qDraft);
         flash("success", "Question saved.");
       }
-      const qs = await facultyListQuestions(facultyKey, selectedExamId);
+      const qs = await facultyListQuestions(selectedExamId);
       setQuestions(qs);
+      try {
+        localStorage.removeItem(`${DRAFT_KEY_PREFIX}${selectedExamId}:${selectedQId}`);
+        localStorage.removeItem(`${DRAFT_KEY_PREFIX}${selectedExamId}:${saved.id}`);
+      } catch {}
       setSelectedQId(saved.id);
       setQDraft(questionToPayload(saved));
       setQDirty(false);
-      void refreshExams(facultyKey, true);
+      void refreshExams(true);
     } catch (err: any) {
       flash("danger", err.message || "Failed to save question");
     } finally {
@@ -549,16 +896,59 @@ export default function App() {
   }
   saveQuestionRef.current = handleSaveCurrentQuestion;
 
-  async function handleDeleteCurrentQuestion(qId: string) {
+  function handleDeleteCurrentQuestion(qId: string) {
     if (!selectedExamId) return;
-    try {
-      await facultyDeleteQuestion(facultyKey, qId);
-      await loadQuestions(facultyKey, selectedExamId);
-      void refreshExams(facultyKey, true);
-      flash("success", "Question deleted.");
-    } catch (err: any) {
-      flash("danger", err.message || "Failed to delete question");
+    const examIdSnapshot = selectedExamId;
+    const target = questions.find((q) => q.id === qId);
+    if (!target) return;
+    const prevIndex = questions.findIndex((q) => q.id === qId);
+    const remaining = questions.filter((q) => q.id !== qId);
+
+    // Undo-over-confirmation: remove immediately and commit deletion after 6 seconds.
+    setQuestions(remaining);
+    if (remaining.length > 0) {
+      const next = remaining[Math.min(prevIndex, remaining.length - 1)];
+      setSelectedQId(next.id);
+      setQDraft(questionToPayload(next));
+    } else {
+      setSelectedQId(null);
+      setQDraft(emptyQuestionDraft(1));
     }
+    setQDirty(false);
+
+    const timer = window.setTimeout(async () => {
+      pendingDeletesRef.current.delete(qId);
+      try {
+        await facultyDeleteQuestion(qId);
+        void refreshExams(true, true);
+      } catch (err: any) {
+        await loadQuestions(examIdSnapshot);
+        flash("danger", err.message || "Could not delete question. Restored.");
+      }
+    }, 6000);
+    pendingDeletesRef.current.set(qId, timer);
+
+    flash("warning", `Removed "${target.title}".`, {
+      durationMs: 6000,
+      actionLabel: "Undo",
+      onAction: () => {
+        const pendingTimer = pendingDeletesRef.current.get(qId);
+        if (pendingTimer !== undefined) {
+          window.clearTimeout(pendingTimer);
+          pendingDeletesRef.current.delete(qId);
+        }
+        setQuestions((curr) => {
+          if (curr.some((x) => x.id === qId)) return curr;
+          const next = [...curr];
+          next.splice(Math.min(prevIndex, next.length), 0, target);
+          return next;
+        });
+        setSelectedQId(target.id);
+        setQDraft(questionToPayload(target));
+        setQDirty(false);
+        flash("success", `Restored "${target.title}".`);
+      },
+    });
   }
 
   function updateOption(idx: number, patch: Partial<MCQOption>) {
@@ -588,7 +978,7 @@ export default function App() {
     setGenDrafts([]);
     setGenModel("");
     try {
-      const res = await facultyGenerateQuestions(facultyKey, genForm);
+      const res = await facultyGenerateQuestions(genForm);
       setGenModel(res.model);
       setGenDrafts(res.questions.map((q) => ({ ...q, selected: true })));
     } catch (err: any) {
@@ -606,7 +996,7 @@ export default function App() {
     try {
       let nextOrder = questions.length + 1;
       for (const d of chosen) {
-        await facultyCreateQuestion(facultyKey, selectedExamId, {
+        await facultyCreateQuestion(selectedExamId, {
           order_index: nextOrder++,
           type: d.type,
           title: d.title,
@@ -622,8 +1012,8 @@ export default function App() {
       }
       setShowGenModal(false);
       setGenDrafts([]);
-      await loadQuestions(facultyKey, selectedExamId);
-      void refreshExams(facultyKey, true);
+      await loadQuestions(selectedExamId);
+      void refreshExams(true);
       flash("success", `Added ${chosen.length} question(s).`);
     } catch (err: any) {
       flash("danger", err.message || "Import failed");
@@ -636,11 +1026,11 @@ export default function App() {
     if (!selectedExamId) return;
     setGradingId(sessionId);
     try {
-      const res = await facultyGradeSession(facultyKey, sessionId);
+      const res = await facultyGradeSession(sessionId);
       setLastGradeResult(res);
       setInspectSession(sessions.find((s) => s.id === sessionId) || null);
-      await refreshLiveData(facultyKey, selectedExamId);
-      void refreshExams(facultyKey, true);
+      await refreshLiveData(selectedExamId);
+      void refreshExams(true);
       flash("success", `Graded: ${res.score.toFixed(1)} / ${res.max_score.toFixed(1)}`);
     } catch (err: any) {
       flash("danger", err.message || "Grading failed");
@@ -652,13 +1042,18 @@ export default function App() {
   async function handleUnlockSession(sessionId: string) {
     if (!selectedExamId) return;
     try {
-      await facultyUnlockSession(facultyKey, sessionId);
-      await refreshLiveData(facultyKey, selectedExamId);
-      void refreshExams(facultyKey, true);
+      await facultyUnlockSession(sessionId);
+      await refreshLiveData(selectedExamId);
+      void refreshExams(true);
       flash("success", "Session unlocked and reset.");
     } catch (err: any) {
       flash("danger", err.message || "Failed to unlock session");
     }
+  }
+
+  function patchEditExam(patch: Partial<typeof editExam>) {
+    setEditExam((prev) => ({ ...prev, ...patch }));
+    setSettingsDirty(true);
   }
 
   function handleCopyCode(code: string) {
@@ -670,42 +1065,47 @@ export default function App() {
   if (!authed) {
     return (
       <div className="center-screen">
-        <form className="auth-card" onSubmit={handleSignIn}>
+        <form className="auth-card" onSubmit={handleSignIn} noValidate>
           <div className="auth-brand">University Assessment Platform</div>
           <h1>Faculty Console</h1>
           <p className="auth-subtitle">Sign in with your instructor access key.</p>
           <div className="field">
             <label htmlFor="faculty-key">Access Key</label>
             <input
+              ref={facultyKeyRef}
               id="faculty-key"
               type="password"
               className="input"
               placeholder="Enter access key"
               value={keyInput}
-              onChange={(e) => setKeyInput(e.target.value)}
+              aria-invalid={Boolean(authTouched && authError)}
+              aria-describedby={authError ? "faculty-key-error" : undefined}
+              onChange={(e) => {
+                setKeyInput(e.target.value);
+                if (authError) setAuthError("");
+              }}
+              onBlur={() => setAuthTouched(true)}
               autoFocus
               required
             />
           </div>
-          {authError && <div className="alert alert-danger">{authError}</div>}
-          <button type="submit" className="btn btn-primary btn-lg btn-full" disabled={checkingAuth}>
+          {authError && (
+            <div id="faculty-key-error" className="alert alert-danger" role="alert">
+              {authError}
+            </div>
+          )}
+          <button
+            type="submit"
+            className="btn btn-primary btn-lg btn-full"
+            aria-busy={checkingAuth}
+            disabled={checkingAuth}
+          >
             {checkingAuth ? "Verifying..." : "Sign In"}
           </button>
         </form>
       </div>
     );
   }
-
-  const filteredLogs = auditLogs.filter((l) => {
-    const q = auditFilter.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      l.roll_number.toLowerCase().includes(q) ||
-      l.question_title.toLowerCase().includes(q) ||
-      l.prompt.toLowerCase().includes(q) ||
-      l.response.toLowerCase().includes(q)
-    );
-  });
 
   const firstPublicTest = qDraft.test_cases.find((t) => !t.is_hidden);
 
@@ -718,6 +1118,7 @@ export default function App() {
             className={`btn-icon${!sidebarCollapsed ? " active" : ""}`}
             onClick={() => setSidebarCollapsed((v) => !v)}
             title={sidebarCollapsed ? "Show assessments sidebar" : "Hide assessments sidebar"}
+            aria-label={sidebarCollapsed ? "Show assessments sidebar" : "Hide assessments sidebar"}
           >
             {sidebarCollapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
           </button>
@@ -732,6 +1133,7 @@ export default function App() {
                 className="btn-icon"
                 onClick={() => handleCopyCode(selectedExam.code || selectedExam.id)}
                 title="Copy exam code"
+                aria-label="Copy exam code"
               >
                 {copiedCode ? <Check size={14} style={{ color: "var(--success-fg)" }} /> : <Copy size={14} />}
               </button>
@@ -739,28 +1141,48 @@ export default function App() {
           )}
         </div>
         <div className="topbar-section">
-          {lastSync && <span className="tag tag-plain mono tabular">{lastSync}</span>}
           <button
             type="button"
-            className={`live-btn${liveEnabled ? " on" : ""}`}
+            className="btn-icon"
+            onClick={() => setCmdOpen(true)}
+            title="Command palette (Ctrl+K)"
+            aria-label="Open command palette"
+          >
+            <Search size={14} />
+          </button>
+          {lastSync && (
+            <span className={`tag tag-plain mono tabular${staleLive ? " tag-warning" : ""}`}>
+              {staleLive ? `Stale · ${lastSync}` : lastSync}
+            </span>
+          )}
+          <button
+            type="button"
+            className={`live-btn${liveEnabled ? (staleLive ? " stale" : " on") : ""}`}
             onClick={() => setLiveEnabled((v) => !v)}
-            title="Toggle 5s live updates"
+            title={staleLive ? "Last background sync failed. Will retry." : "Toggle 5s live updates"}
           >
             <Radio size={12} />
-            {liveEnabled ? "Live" : "Paused"}
+            {liveEnabled ? (staleLive ? "Stale" : "Live") : "Paused"}
           </button>
           <button
             type="button"
             className="btn-icon"
             onClick={() => {
-              void refreshExams(facultyKey, true);
-              if (selectedExamId) void refreshLiveData(facultyKey, selectedExamId);
+              void refreshExams(true);
+              if (selectedExamId) void refreshLiveData(selectedExamId);
             }}
             title="Refresh now"
+            aria-label="Refresh now"
           >
             <RefreshCw size={14} />
           </button>
-          <button type="button" className="btn-icon" onClick={handleSignOut} title="Sign out">
+          <button
+            type="button"
+            className="btn-icon"
+            onClick={() => void handleSignOut()}
+            title="Sign out"
+            aria-label="Sign out"
+          >
             <LogOut size={14} />
           </button>
         </div>
@@ -781,22 +1203,61 @@ export default function App() {
                   <Plus size={13} /> New
                 </button>
               </div>
-              <div className="exam-list">
-                {exams.map((ex) => (
-                  <button
-                    key={ex.id}
-                    type="button"
-                    className={`exam-item${ex.id === selectedExamId ? " active" : ""}`}
-                    onClick={() => setSelectedExamId(ex.id)}
-                  >
-                    <div className="exam-item-title">{ex.title}</div>
-                    <div className="exam-item-meta">
-                      <span className="mono">{ex.code || ex.id.slice(0, 6)}</span>
-                      <span className={statusTagClass(ex.status)}>{ex.status}</span>
-                    </div>
-                  </button>
-                ))}
-                {exams.length === 0 && <div className="empty-state">No assessments yet.</div>}
+              <div className="exam-list" role="listbox" aria-label="Assessments">
+                {loadingExams && exams.length === 0 ? (
+                  <SidebarSkeleton />
+                ) : examsError && exams.length === 0 ? (
+                  <div className="empty-state" style={{ padding: "24px 12px" }}>
+                    <p style={{ color: "var(--danger-fg)" }}>{examsError}</p>
+                    <button type="button" className="btn btn-sm" onClick={() => void refreshExams(true)}>
+                      <RefreshCw size={12} /> Retry
+                    </button>
+                  </div>
+                ) : exams.length === 0 ? (
+                  <div className="empty-state" style={{ padding: "28px 12px" }}>
+                    <p>No assessments yet.</p>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() => setShowNewExamModal(true)}
+                    >
+                      <Plus size={12} /> Create Assessment
+                    </button>
+                  </div>
+                ) : (
+                  exams.map((ex, idx) => (
+                    <button
+                      key={ex.id}
+                      type="button"
+                      role="option"
+                      aria-selected={ex.id === selectedExamId}
+                      className={`exam-item${ex.id === selectedExamId ? " active" : ""}`}
+                      onClick={() => {
+                        if (ex.id === selectedExamId) return;
+                        guardUnsaved(
+                          qDirty || settingsDirty,
+                          "Discard unsaved changes before switching assessments?",
+                          () => setSelectedExamId(ex.id),
+                        );
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "ArrowDown" && idx < exams.length - 1) {
+                          e.preventDefault();
+                          (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
+                        } else if (e.key === "ArrowUp" && idx > 0) {
+                          e.preventDefault();
+                          (e.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
+                        }
+                      }}
+                    >
+                      <div className="exam-item-title">{ex.title}</div>
+                      <div className="exam-item-meta">
+                        <span className="mono">{ex.code || ex.id.slice(0, 6)}</span>
+                        <span className={statusTagClass(ex.status)}>{ex.status}</span>
+                      </div>
+                    </button>
+                  ))
+                )}
               </div>
             </aside>
             <SplitHandle
@@ -842,41 +1303,54 @@ export default function App() {
               </div>
 
               <div className="subnav">
-                <div className="subnav-tabs">
-                  <button
-                    type="button"
-                    className={`subnav-tab${tab === "questions" ? " active" : ""}`}
-                    onClick={() => setTab("questions")}
-                  >
-                    <FileText size={13} /> Questions
-                  </button>
-                  <button
-                    type="button"
-                    className={`subnav-tab${tab === "submissions" ? " active" : ""}`}
-                    onClick={() => setTab("submissions")}
-                  >
-                    <Users size={13} /> Submissions ({sessions.length})
-                  </button>
-                  <button
-                    type="button"
-                    className={`subnav-tab${tab === "audit" ? " active" : ""}`}
-                    onClick={() => setTab("audit")}
-                  >
-                    <ShieldAlert size={13} /> Audit Logs ({auditLogs.length})
-                  </button>
-                  <button
-                    type="button"
-                    className={`subnav-tab${tab === "settings" ? " active" : ""}`}
-                    onClick={() => setTab("settings")}
-                  >
-                    <Settings size={13} /> Settings
-                  </button>
+                <div className="subnav-tabs" role="tablist" aria-label="Assessment sections">
+                  {(
+                    [
+                      { id: "questions", label: "Questions", icon: <FileText size={13} /> },
+                      { id: "submissions", label: `Submissions (${sessionsTotal})`, icon: <Users size={13} /> },
+                      { id: "audit", label: `Audit Logs (${auditTotal})`, icon: <ShieldAlert size={13} /> },
+                      { id: "settings", label: "Settings", icon: <Settings size={13} /> },
+                    ] as { id: FacultyTab; label: string; icon: React.ReactNode }[]
+                  ).map((item, idx, arr) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={tab === item.id}
+                      className={`subnav-tab${tab === item.id ? " active" : ""}`}
+                      onClick={() => setTab(item.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === "ArrowRight") {
+                          e.preventDefault();
+                          const next = (idx + 1) % arr.length;
+                          setTab(arr[next].id);
+                          (e.currentTarget.parentElement?.children[next] as HTMLElement | undefined)?.focus();
+                        } else if (e.key === "ArrowLeft") {
+                          e.preventDefault();
+                          const prev = (idx - 1 + arr.length) % arr.length;
+                          setTab(arr[prev].id);
+                          (e.currentTarget.parentElement?.children[prev] as HTMLElement | undefined)?.focus();
+                        }
+                      }}
+                    >
+                      {item.icon} {item.label}
+                    </button>
+                  ))}
                 </div>
-                {banner && (
-                  <span className={banner.type === "success" ? "tag tag-success" : "tag tag-danger"}>
-                    {banner.text}
-                  </span>
-                )}
+                <div className="toolbar-group">
+                  {(qDirty || settingsDirty) && <span className="tag tag-warning">Unsaved</span>}
+                  <select
+                    className="select-sm"
+                    aria-label="Assessment status"
+                    value={selectedExam.status}
+                    onChange={(e) => void handleQuickStatusChange(e.target.value as ExamStatus)}
+                    title="Quick-change assessment status"
+                  >
+                    <option value="DRAFT">Draft</option>
+                    <option value="PUBLISHED">Published</option>
+                    <option value="CLOSED">Closed</option>
+                  </select>
+                </div>
               </div>
 
               {/* ---------- TAB 1: INLINE MARKDOWN QUESTION STUDIO ---------- */}
@@ -910,38 +1384,78 @@ export default function App() {
                         <Sparkles size={12} /> Generate with AI
                       </button>
                     </div>
-                    <div className="studio-qlist-scroll">
-                      {questions.map((q, idx) => (
-                        <button
-                          key={q.id}
-                          type="button"
-                          className={`studio-qitem${selectedQId === q.id ? " active" : ""}`}
-                          onClick={() => selectQuestion(q)}
-                        >
-                          <div className="studio-qitem-top">
-                            <span className="mono">
-                              Q{idx + 1} · {q.type}
-                            </span>
-                            <span className="tabular">{q.points}p</span>
-                          </div>
-                          <div className="studio-qitem-title">{q.title}</div>
-                        </button>
-                      ))}
-                      {selectedQId === "NEW" && (
-                        <div className="studio-qitem active">
-                          <div className="studio-qitem-top">
-                            <span className="mono">NEW · {qDraft.type}</span>
-                            <span>{qDraft.points}p</span>
-                          </div>
-                          <div className="studio-qitem-title">{qDraft.title || "Untitled"}</div>
+                    <div className="studio-qlist-scroll" role="listbox" aria-label="Questions">
+                      {loadingQuestions && questions.length === 0 ? (
+                        <QuestionListSkeleton />
+                      ) : questionsError && questions.length === 0 ? (
+                        <div className="empty-state" style={{ padding: "20px 10px" }}>
+                          <p style={{ color: "var(--danger-fg)" }}>{questionsError}</p>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => void loadQuestions(selectedExam.id)}
+                          >
+                            <RefreshCw size={12} /> Retry
+                          </button>
                         </div>
+                      ) : (
+                        <>
+                          {questions.map((q, idx) => (
+                            <button
+                              key={q.id}
+                              type="button"
+                              role="option"
+                              aria-selected={selectedQId === q.id}
+                              className={`studio-qitem${selectedQId === q.id ? " active" : ""}`}
+                              onClick={() => selectQuestion(q)}
+                              onKeyDown={(e) => {
+                                if (e.key === "ArrowDown" && idx < questions.length - 1) {
+                                  e.preventDefault();
+                                  (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
+                                } else if (e.key === "ArrowUp" && idx > 0) {
+                                  e.preventDefault();
+                                  (e.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
+                                }
+                              }}
+                            >
+                              <div className="studio-qitem-top">
+                                <span className="mono">
+                                  Q{idx + 1} · {q.type}
+                                </span>
+                                <span className="tabular">{q.points}p</span>
+                              </div>
+                              <div className="studio-qitem-title">{q.title}</div>
+                            </button>
+                          ))}
+                          {selectedQId === "NEW" && (
+                            <div className="studio-qitem active">
+                              <div className="studio-qitem-top">
+                                <span className="mono">NEW · {qDraft.type}</span>
+                                <span>{qDraft.points}p</span>
+                              </div>
+                              <div className="studio-qitem-title">{qDraft.title || "Untitled"}</div>
+                            </div>
+                          )}
+                        </>
                       )}
                     </div>
                   </div>
 
                   {!selectedQId ? (
                     <div className="empty-state" style={{ flex: 1 }}>
-                      Select a question, or add a Coding / MCQ / AI-generated problem.
+                      <p>No question selected. Start authoring your assessment.</p>
+                      <div className="toolbar-group" style={{ justifyContent: "center" }}>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          onClick={() => startNewQuestion("CODING")}
+                        >
+                          <Code2 size={12} /> Add Coding Problem
+                        </button>
+                        <button type="button" className="btn btn-sm" onClick={() => startNewQuestion("MCQ")}>
+                          <ListChecks size={12} /> Add MCQ
+                        </button>
+                      </div>
                     </div>
                   ) : (
                     <>
@@ -1008,9 +1522,11 @@ export default function App() {
                         </div>
 
                         <div className="studio-subtabs">
-                          <div className="subnav-tabs">
+                          <div className="subnav-tabs" role="tablist" aria-label="Question editor mode">
                             <button
                               type="button"
+                              role="tab"
+                              aria-selected={studioTab === "markdown"}
                               className={`subnav-tab${studioTab === "markdown" ? " active" : ""}`}
                               onClick={() => setStudioTab("markdown")}
                             >
@@ -1019,6 +1535,8 @@ export default function App() {
                             {qDraft.type === "CODING" && (
                               <button
                                 type="button"
+                                role="tab"
+                                aria-selected={studioTab === "starter"}
                                 className={`subnav-tab${studioTab === "starter" ? " active" : ""}`}
                                 onClick={() => setStudioTab("starter")}
                               >
@@ -1027,6 +1545,8 @@ export default function App() {
                             )}
                             <button
                               type="button"
+                              role="tab"
+                              aria-selected={studioTab === "cases"}
                               className={`subnav-tab${studioTab === "cases" ? " active" : ""}`}
                               onClick={() => setStudioTab("cases")}
                             >
@@ -1040,6 +1560,7 @@ export default function App() {
                             className={`btn-icon${showPreview ? " active" : ""}`}
                             onClick={() => setShowPreview((v) => !v)}
                             title={showPreview ? "Hide preview" : "Show preview"}
+                            aria-label={showPreview ? "Hide preview" : "Show preview"}
                           >
                             {showPreview ? <EyeOff size={14} /> : <Eye size={14} />}
                           </button>
@@ -1328,13 +1849,35 @@ export default function App() {
                     <button
                       type="button"
                       className="btn btn-sm"
-                      onClick={() => void refreshLiveData(facultyKey, selectedExam.id)}
+                      onClick={() => void refreshLiveData(selectedExam.id)}
                     >
                       <RefreshCw size={12} /> Refresh
                     </button>
                   </div>
-                  {sessions.length === 0 ? (
-                    <div className="panel-card empty-state">No students have joined this assessment yet.</div>
+                  {loadingLive && sessions.length === 0 ? (
+                    <TableSkeleton rows={5} cols={7} />
+                  ) : liveError && sessions.length === 0 ? (
+                    <div className="panel-card empty-state">
+                      <p style={{ color: "var(--danger-fg)" }}>{liveError}</p>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => void refreshLiveData(selectedExam.id)}
+                      >
+                        <RefreshCw size={12} /> Retry
+                      </button>
+                    </div>
+                  ) : sessions.length === 0 ? (
+                    <div className="panel-card empty-state">
+                      <p>No students have joined this assessment yet.</p>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => handleCopyCode(selectedExam.code || selectedExam.id)}
+                      >
+                        <Copy size={12} /> Copy Exam Code ({selectedExam.code || selectedExam.id.slice(0, 6)})
+                      </button>
+                    </div>
                   ) : (
                     <div className="table-wrap">
                       <table className="data-table">
@@ -1403,6 +1946,31 @@ export default function App() {
                       </table>
                     </div>
                   )}
+                  {sessionsTotal > PAGE_SIZE && (
+                    <div className="toolbar-group" style={{ justifyContent: "space-between", marginTop: 12 }}>
+                      <span className="tag tag-plain tabular">
+                        Showing {sessionsOffset + 1}–{Math.min(sessionsOffset + PAGE_SIZE, sessionsTotal)} of {sessionsTotal}
+                      </span>
+                      <div className="toolbar-group">
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={sessionsOffset === 0}
+                          onClick={() => setSessionsOffset((o) => Math.max(0, o - PAGE_SIZE))}
+                        >
+                          Previous
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={sessionsOffset + PAGE_SIZE >= sessionsTotal}
+                          onClick={() => setSessionsOffset((o) => o + PAGE_SIZE)}
+                        >
+                          Next
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1414,13 +1982,33 @@ export default function App() {
                     <input
                       className="input"
                       style={{ width: 260, height: 28, padding: "0 9px" }}
-                      placeholder="Filter logs..."
+                      placeholder="Search logs..."
                       value={auditFilter}
                       onChange={(e) => setAuditFilter(e.target.value)}
                     />
                   </div>
-                  {filteredLogs.length === 0 ? (
-                    <div className="panel-card empty-state">No AI interactions recorded.</div>
+                  {loadingLive && auditLogs.length === 0 ? (
+                    <TableSkeleton rows={5} cols={5} />
+                  ) : liveError && auditLogs.length === 0 ? (
+                    <div className="panel-card empty-state">
+                      <p style={{ color: "var(--danger-fg)" }}>{liveError}</p>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => void refreshLiveData(selectedExam.id)}
+                      >
+                        <RefreshCw size={12} /> Retry
+                      </button>
+                    </div>
+                  ) : auditLogs.length === 0 ? (
+                    <div className="panel-card empty-state">
+                      <p>{auditFilter.trim() ? "No audit logs match your search." : "No AI interactions recorded yet."}</p>
+                      {auditFilter.trim() && (
+                        <button type="button" className="btn btn-sm" onClick={() => setAuditFilter("")}>
+                          Clear search
+                        </button>
+                      )}
+                    </div>
                   ) : (
                     <div className="table-wrap">
                       <table className="data-table">
@@ -1434,7 +2022,7 @@ export default function App() {
                           </tr>
                         </thead>
                         <tbody>
-                          {filteredLogs.map((l) => (
+                          {auditLogs.map((l) => (
                             <tr key={l.id}>
                               <td className="mono">{l.roll_number}</td>
                               <td style={{ color: "var(--fg-muted)" }}>{l.question_title || "—"}</td>
@@ -1449,13 +2037,38 @@ export default function App() {
                       </table>
                     </div>
                   )}
+                  {auditTotal > PAGE_SIZE && (
+                    <div className="toolbar-group" style={{ justifyContent: "space-between", marginTop: 12 }}>
+                      <span className="tag tag-plain tabular">
+                        Showing {auditOffset + 1}–{Math.min(auditOffset + PAGE_SIZE, auditTotal)} of {auditTotal}
+                      </span>
+                      <div className="toolbar-group">
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={auditOffset === 0}
+                          onClick={() => setAuditOffset((o) => Math.max(0, o - PAGE_SIZE))}
+                        >
+                          Previous
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={auditOffset + PAGE_SIZE >= auditTotal}
+                          onClick={() => setAuditOffset((o) => o + PAGE_SIZE)}
+                        >
+                          Next
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
               {/* ---------- TAB 4: SETTINGS & SCHEDULE ---------- */}
               {tab === "settings" && (
                 <div className="faculty-scroll">
-                  <form className="panel-card" style={{ maxWidth: 740 }} onSubmit={handleSaveExamSettings}>
+                  <form className="panel-card" style={{ maxWidth: 740 }} onSubmit={handleSaveExamSettings} noValidate>
                     <div className="panel-card-head">
                       <h3>Assessment Configuration</h3>
                       <span className={editExam.is_graded ? "tag tag-danger" : "tag tag-accent"}>
@@ -1465,43 +2078,65 @@ export default function App() {
 
                     <div className="form-grid-2">
                       <div className="field">
-                        <label>Title</label>
+                        <label htmlFor="edit-exam-title">Title</label>
                         <input
+                          ref={editExamTitleRef}
+                          id="edit-exam-title"
                           className="input"
                           value={editExam.title}
-                          onChange={(e) => setEditExam({ ...editExam, title: e.target.value })}
+                          aria-invalid={Boolean(editExamTouched && editExamTitleError)}
+                          aria-describedby={editExamTitleError ? "edit-exam-title-err" : undefined}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            patchEditExam({ title: val });
+                            if (editExamTouched) {
+                              setEditExamTitleError(val.trim() ? "" : "Assessment title cannot be empty.");
+                            }
+                          }}
+                          onBlur={() => {
+                            setEditExamTouched(true);
+                            setEditExamTitleError(editExam.title.trim() ? "" : "Assessment title cannot be empty.");
+                          }}
                           required
                         />
+                        {editExamTouched && editExamTitleError && (
+                          <div id="edit-exam-title-err" className="field-error" role="alert">
+                            {editExamTitleError}
+                          </div>
+                        )}
                       </div>
                       <div className="field">
-                        <label>Short Exam Code</label>
+                        <label htmlFor="edit-exam-code">Short Exam Code</label>
                         <input
+                          id="edit-exam-code"
                           className="input mono"
                           maxLength={16}
                           placeholder="e.g., DSA-MID"
                           value={editExam.code}
-                          onChange={(e) => setEditExam({ ...editExam, code: e.target.value.toUpperCase() })}
+                          onChange={(e) => patchEditExam({ code: e.target.value.toUpperCase() })}
                         />
                       </div>
                     </div>
 
                     <div className="field">
-                      <label>Instructions (Markdown, shown in pre-exam lobby)</label>
+                      <label htmlFor="edit-exam-desc">Instructions (Markdown, shown in pre-exam lobby)</label>
                       <textarea
+                        id="edit-exam-desc"
                         className="textarea mono"
                         rows={5}
                         value={editExam.description}
-                        onChange={(e) => setEditExam({ ...editExam, description: e.target.value })}
+                        onChange={(e) => patchEditExam({ description: e.target.value })}
                       />
                     </div>
 
                     <div className="form-grid-3">
                       <div className="field">
-                        <label>Status</label>
+                        <label htmlFor="edit-exam-status">Status</label>
                         <select
+                          id="edit-exam-status"
                           className="select"
                           value={editExam.status}
-                          onChange={(e) => setEditExam({ ...editExam, status: e.target.value as ExamStatus })}
+                          onChange={(e) => patchEditExam({ status: e.target.value as ExamStatus })}
                         >
                           <option value="DRAFT">Draft</option>
                           <option value="PUBLISHED">Published</option>
@@ -1509,44 +2144,48 @@ export default function App() {
                         </select>
                       </div>
                       <div className="field">
-                        <label>Duration (min)</label>
+                        <label htmlFor="edit-exam-duration">Duration (min)</label>
                         <input
+                          id="edit-exam-duration"
                           type="number"
                           min={1}
                           className="input tabular"
                           value={editExam.duration_minutes}
-                          onChange={(e) => setEditExam({ ...editExam, duration_minutes: Number(e.target.value) })}
+                          onChange={(e) => patchEditExam({ duration_minutes: Number(e.target.value) })}
                         />
                       </div>
                       <div className="field">
-                        <label>Max AI Hints</label>
+                        <label htmlFor="edit-exam-prompts">Max AI Hints</label>
                         <input
+                          id="edit-exam-prompts"
                           type="number"
                           min={0}
                           className="input tabular"
                           value={editExam.max_ai_prompts}
-                          onChange={(e) => setEditExam({ ...editExam, max_ai_prompts: Number(e.target.value) })}
+                          onChange={(e) => patchEditExam({ max_ai_prompts: Number(e.target.value) })}
                         />
                       </div>
                     </div>
 
                     <div className="form-grid-2">
                       <div className="field">
-                        <label>Opens At (optional)</label>
+                        <label htmlFor="edit-exam-starts">Opens At (optional)</label>
                         <input
+                          id="edit-exam-starts"
                           type="datetime-local"
                           className="input"
                           value={editExam.starts_at}
-                          onChange={(e) => setEditExam({ ...editExam, starts_at: e.target.value })}
+                          onChange={(e) => patchEditExam({ starts_at: e.target.value })}
                         />
                       </div>
                       <div className="field">
-                        <label>Closes At (optional)</label>
+                        <label htmlFor="edit-exam-ends">Closes At (optional)</label>
                         <input
+                          id="edit-exam-ends"
                           type="datetime-local"
                           className="input"
                           value={editExam.ends_at}
-                          onChange={(e) => setEditExam({ ...editExam, ends_at: e.target.value })}
+                          onChange={(e) => patchEditExam({ ends_at: e.target.value })}
                         />
                       </div>
                     </div>
@@ -1560,8 +2199,7 @@ export default function App() {
                               type="checkbox"
                               checked={editExam.allowed_language_ids.includes(lang.id)}
                               onChange={() =>
-                                setEditExam({
-                                  ...editExam,
+                                patchEditExam({
                                   allowed_language_ids: toggleLanguage(editExam.allowed_language_ids, lang.id),
                                 })
                               }
@@ -1577,18 +2215,25 @@ export default function App() {
                         <input
                           type="checkbox"
                           checked={editExam.is_graded}
-                          onChange={(e) => setEditExam({ ...editExam, is_graded: e.target.checked })}
+                          onChange={(e) => patchEditExam({ is_graded: e.target.checked })}
                         />
                         Graded exam (requires Exam_Kiosk account and enforces strict server deadline)
                       </label>
                     </div>
 
                     <div className="toolbar-group" style={{ justifyContent: "space-between", marginTop: 18 }}>
-                      <button type="button" className="btn btn-danger" onClick={() => void handleDeleteExam()}>
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        onClick={() => {
+                          setDeleteConfirmText("");
+                          setDeleteExamModalOpen(true);
+                        }}
+                      >
                         <Trash2 size={13} /> Delete
                       </button>
-                      <button type="submit" className="btn btn-primary">
-                        <Save size={13} /> Save Settings
+                      <button type="submit" className="btn btn-primary" aria-busy={savingExam} disabled={savingExam}>
+                        <Save size={13} /> {savingExam ? "Saving..." : settingsDirty ? "Save Settings*" : "Save Settings"}
                       </button>
                     </div>
                   </form>
@@ -1601,369 +2246,325 @@ export default function App() {
 
       {/* Modal: New Assessment */}
       {showNewExamModal && (
-        <div className="modal-backdrop" onClick={() => setShowNewExamModal(false)}>
-          <form className="modal-card" onClick={(e) => e.stopPropagation()} onSubmit={handleCreateExam}>
-            <div className="modal-head">
-              <h3>New Assessment</h3>
-              <button type="button" className="btn-icon" onClick={() => setShowNewExamModal(false)}>
-                <X size={15} />
-              </button>
-            </div>
-            <div className="modal-body">
-              <div className="form-grid-2">
-                <div className="field">
-                  <label>Title</label>
-                  <input
-                    className="input"
-                    placeholder="Data Structures Midterm"
-                    value={newExam.title}
-                    onChange={(e) => setNewExam({ ...newExam, title: e.target.value })}
-                    required
-                  />
-                </div>
-                <div className="field">
-                  <label>Code (auto if blank)</label>
-                  <input
-                    className="input mono"
-                    maxLength={16}
-                    placeholder="DSA-MID"
-                    value={newExam.code}
-                    onChange={(e) => setNewExam({ ...newExam, code: e.target.value.toUpperCase() })}
-                  />
-                </div>
-              </div>
-              <div className="field">
-                <label>Lobby Instructions (Markdown)</label>
-                <textarea
-                  className="textarea mono"
-                  rows={3}
-                  value={newExam.description}
-                  onChange={(e) => setNewExam({ ...newExam, description: e.target.value })}
-                />
-              </div>
-              <div className="form-grid-3">
-                <div className="field">
-                  <label>Status</label>
-                  <select
-                    className="select"
-                    value={newExam.status}
-                    onChange={(e) => setNewExam({ ...newExam, status: e.target.value as ExamStatus })}
-                  >
-                    <option value="DRAFT">Draft</option>
-                    <option value="PUBLISHED">Published</option>
-                  </select>
-                </div>
-                <div className="field">
-                  <label>Duration (min)</label>
-                  <input
-                    type="number"
-                    min={1}
-                    className="input tabular"
-                    value={newExam.duration_minutes}
-                    onChange={(e) => setNewExam({ ...newExam, duration_minutes: Number(e.target.value) })}
-                  />
-                </div>
-                <div className="field">
-                  <label>Max AI Hints</label>
-                  <input
-                    type="number"
-                    min={0}
-                    className="input tabular"
-                    value={newExam.max_ai_prompts}
-                    onChange={(e) => setNewExam({ ...newExam, max_ai_prompts: Number(e.target.value) })}
-                  />
-                </div>
-              </div>
-              <div className="form-grid-2">
-                <div className="field">
-                  <label>Opens At (optional)</label>
-                  <input
-                    type="datetime-local"
-                    className="input"
-                    value={newExam.starts_at}
-                    onChange={(e) => setNewExam({ ...newExam, starts_at: e.target.value })}
-                  />
-                </div>
-                <div className="field">
-                  <label>Closes At (optional)</label>
-                  <input
-                    type="datetime-local"
-                    className="input"
-                    value={newExam.ends_at}
-                    onChange={(e) => setNewExam({ ...newExam, ends_at: e.target.value })}
-                  />
-                </div>
-              </div>
-              <div className="field">
-                <label>Allowed Coding Languages</label>
-                <div className="toolbar-group" style={{ gap: 12, paddingTop: 4 }}>
-                  {LANGUAGES.map((lang) => (
-                    <label key={lang.id} className="checkbox-row">
-                      <input
-                        type="checkbox"
-                        checked={newExam.allowed_language_ids.includes(lang.id)}
-                        onChange={() =>
-                          setNewExam({
-                            ...newExam,
-                            allowed_language_ids: toggleLanguage(newExam.allowed_language_ids, lang.id),
-                          })
-                        }
-                      />
-                      {lang.label}
-                    </label>
-                  ))}
-                </div>
-              </div>
-              <label className="checkbox-row">
-                <input
-                  type="checkbox"
-                  checked={newExam.is_graded}
-                  onChange={(e) => setNewExam({ ...newExam, is_graded: e.target.checked })}
-                />
-                Graded exam (kiosk account + strict deadline)
-              </label>
-            </div>
-            <div className="modal-foot">
-              <button type="button" className="btn" onClick={() => setShowNewExamModal(false)}>
+        <Modal
+          title="New Assessment"
+          onClose={() => !creatingExam && setShowNewExamModal(false)}
+          footer={
+            <>
+              <button
+                type="button"
+                className="btn"
+                disabled={creatingExam}
+                onClick={() => setShowNewExamModal(false)}
+              >
                 Cancel
               </button>
-              <button type="submit" className="btn btn-primary">
-                Create Assessment
+              <button
+                type="submit"
+                form="new-exam-form"
+                className="btn btn-primary"
+                aria-busy={creatingExam}
+                disabled={creatingExam}
+              >
+                {creatingExam ? "Creating..." : "Create Assessment"}
               </button>
+            </>
+          }
+        >
+          <form id="new-exam-form" onSubmit={handleCreateExam} noValidate>
+            <div className="form-grid-2">
+              <div className="field">
+                <label htmlFor="new-exam-title">Title</label>
+                <input
+                  ref={newExamTitleRef}
+                  id="new-exam-title"
+                  className="input"
+                  placeholder="Data Structures Midterm"
+                  value={newExam.title}
+                  aria-invalid={Boolean(newExamTouched && newExamTitleError)}
+                  aria-describedby={newExamTitleError ? "new-exam-title-err" : undefined}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setNewExam({ ...newExam, title: val });
+                    if (newExamTouched) {
+                      setNewExamTitleError(val.trim() ? "" : "Enter a title for this assessment.");
+                    }
+                  }}
+                  onBlur={() => {
+                    setNewExamTouched(true);
+                    setNewExamTitleError(newExam.title.trim() ? "" : "Enter a title for this assessment.");
+                  }}
+                  required
+                />
+                {newExamTouched && newExamTitleError && (
+                  <div id="new-exam-title-err" className="field-error" role="alert">
+                    {newExamTitleError}
+                  </div>
+                )}
+              </div>
+              <div className="field">
+                <label htmlFor="new-exam-code">Code (auto if blank)</label>
+                <input
+                  id="new-exam-code"
+                  className="input mono"
+                  maxLength={16}
+                  placeholder="DSA-MID"
+                  value={newExam.code}
+                  onChange={(e) => setNewExam({ ...newExam, code: e.target.value.toUpperCase() })}
+                />
+              </div>
             </div>
+            <div className="field">
+              <label htmlFor="new-exam-desc">Lobby Instructions (Markdown)</label>
+              <textarea
+                id="new-exam-desc"
+                className="textarea mono"
+                rows={3}
+                value={newExam.description}
+                onChange={(e) => setNewExam({ ...newExam, description: e.target.value })}
+              />
+            </div>
+            <div className="form-grid-3">
+              <div className="field">
+                <label htmlFor="new-exam-status">Status</label>
+                <select
+                  id="new-exam-status"
+                  className="select"
+                  value={newExam.status}
+                  onChange={(e) => setNewExam({ ...newExam, status: e.target.value as ExamStatus })}
+                >
+                  <option value="DRAFT">Draft</option>
+                  <option value="PUBLISHED">Published</option>
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="new-exam-duration">Duration (min)</label>
+                <input
+                  id="new-exam-duration"
+                  type="number"
+                  min={1}
+                  className="input tabular"
+                  value={newExam.duration_minutes}
+                  onChange={(e) => setNewExam({ ...newExam, duration_minutes: Number(e.target.value) })}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="new-exam-prompts">Max AI Hints</label>
+                <input
+                  id="new-exam-prompts"
+                  type="number"
+                  min={0}
+                  className="input tabular"
+                  value={newExam.max_ai_prompts}
+                  onChange={(e) => setNewExam({ ...newExam, max_ai_prompts: Number(e.target.value) })}
+                />
+              </div>
+            </div>
+            <div className="form-grid-2">
+              <div className="field">
+                <label htmlFor="new-exam-starts">Opens At (optional)</label>
+                <input
+                  id="new-exam-starts"
+                  type="datetime-local"
+                  className="input"
+                  value={newExam.starts_at}
+                  onChange={(e) => setNewExam({ ...newExam, starts_at: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="new-exam-ends">Closes At (optional)</label>
+                <input
+                  id="new-exam-ends"
+                  type="datetime-local"
+                  className="input"
+                  value={newExam.ends_at}
+                  onChange={(e) => setNewExam({ ...newExam, ends_at: e.target.value })}
+                />
+              </div>
+            </div>
+            <div className="field">
+              <label>Allowed Coding Languages</label>
+              <div className="toolbar-group" style={{ gap: 12, paddingTop: 4 }}>
+                {LANGUAGES.map((lang) => (
+                  <label key={lang.id} className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={newExam.allowed_language_ids.includes(lang.id)}
+                      onChange={() =>
+                        setNewExam({
+                          ...newExam,
+                          allowed_language_ids: toggleLanguage(newExam.allowed_language_ids, lang.id),
+                        })
+                      }
+                    />
+                    {lang.label}
+                  </label>
+                ))}
+              </div>
+            </div>
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={newExam.is_graded}
+                onChange={(e) => setNewExam({ ...newExam, is_graded: e.target.checked })}
+              />
+              Graded exam (kiosk account + strict deadline)
+            </label>
           </form>
-        </div>
+        </Modal>
       )}
 
       {/* Modal: AI Question Generator */}
       {showGenModal && (
-        <div className="modal-backdrop" onClick={() => setShowGenModal(false)}>
-          <div className="modal-card wide" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-head">
-              <h3>Generate Questions with AI</h3>
-              <button type="button" className="btn-icon" onClick={() => setShowGenModal(false)}>
-                <X size={15} />
-              </button>
-            </div>
-            <div className="modal-body">
-              <form onSubmit={handleGenerateAI} className="panel-card" style={{ background: "var(--bg-canvas)" }}>
-                <div className="field">
-                  <label>Topic / Syllabus Area</label>
-                  <input
-                    className="input"
-                    placeholder="e.g., Graph BFS/DFS, SQL joins, Sliding window"
-                    value={genForm.topic}
-                    onChange={(e) => setGenForm({ ...genForm, topic: e.target.value })}
-                    required
-                  />
-                </div>
-                <div className="form-grid-3">
-                  <div className="field">
-                    <label>Type</label>
-                    <select
-                      className="select"
-                      value={genForm.type}
-                      onChange={(e) =>
-                        setGenForm({ ...genForm, type: e.target.value as "CODING" | "MCQ" | "MIXED" })
-                      }
-                    >
-                      <option value="MIXED">Mixed</option>
-                      <option value="CODING">Coding only</option>
-                      <option value="MCQ">MCQ only</option>
-                    </select>
-                  </div>
-                  <div className="field">
-                    <label>Difficulty</label>
-                    <select
-                      className="select"
-                      value={genForm.difficulty}
-                      onChange={(e) =>
-                        setGenForm({ ...genForm, difficulty: e.target.value as "EASY" | "MEDIUM" | "HARD" })
-                      }
-                    >
-                      <option value="EASY">Easy</option>
-                      <option value="MEDIUM">Medium</option>
-                      <option value="HARD">Hard</option>
-                    </select>
-                  </div>
-                  <div className="field">
-                    <label>Count (1–5)</label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={5}
-                      className="input tabular"
-                      value={genForm.count}
-                      onChange={(e) => setGenForm({ ...genForm, count: Number(e.target.value) })}
-                    />
-                  </div>
-                </div>
-                <div className="toolbar-group" style={{ justifyContent: "space-between" }}>
-                  <select
-                    className="select-sm"
-                    value={genForm.default_language_id}
-                    onChange={(e) => setGenForm({ ...genForm, default_language_id: Number(e.target.value) })}
-                  >
-                    {LANGUAGES.map((l) => (
-                      <option key={l.id} value={l.id}>
-                        {l.label}
-                      </option>
-                    ))}
-                  </select>
-                  <button type="submit" className="btn btn-primary" disabled={generating}>
-                    <Sparkles size={13} />
-                    {generating ? "Generating..." : "Generate Drafts"}
-                  </button>
-                </div>
-              </form>
-
-              {genDrafts.length > 0 && (
-                <>
-                  <div className="panel-card-head" style={{ marginBottom: 8 }}>
-                    <h3>Generated Drafts</h3>
-                    {genModel && <span className="tag mono">{genModel}</span>}
-                  </div>
-                  {genDrafts.map((d, idx) => (
-                    <div key={idx} className="compact-row">
-                      <label className="checkbox-row" style={{ alignItems: "flex-start", width: "100%" }}>
-                        <input
-                          type="checkbox"
-                          style={{ marginTop: 3 }}
-                          checked={d.selected}
-                          onChange={(e) =>
-                            setGenDrafts((prev) =>
-                              prev.map((item, i) => (i === idx ? { ...item, selected: e.target.checked } : item)),
-                            )
-                          }
-                        />
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                          <div className="toolbar-group" style={{ marginBottom: 6 }}>
-                            <span className={d.type === "MCQ" ? "tag tag-accent" : "tag tag-success"}>{d.type}</span>
-                            <strong>{d.title}</strong>
-                            <span className="tag tabular">{d.points} pts</span>
-                          </div>
-                          <MarkdownText text={d.prompt} />
-                        </div>
-                      </label>
-                    </div>
-                  ))}
-                </>
-              )}
-            </div>
-            <div className="modal-foot">
-              <button type="button" className="btn" onClick={() => setShowGenModal(false)}>
+        <Modal
+          title="Generate Questions with AI"
+          wide
+          onClose={() => !generating && !savingGenerated && setShowGenModal(false)}
+          footer={
+            <>
+              <button
+                type="button"
+                className="btn"
+                disabled={savingGenerated}
+                onClick={() => setShowGenModal(false)}
+              >
                 Close
               </button>
               <button
                 type="button"
                 className="btn btn-success"
+                aria-busy={savingGenerated}
                 disabled={savingGenerated || genDrafts.filter((d) => d.selected).length === 0}
                 onClick={() => void handleImportGenerated()}
               >
                 {savingGenerated ? "Adding..." : `Add Selected (${genDrafts.filter((d) => d.selected).length})`}
               </button>
+            </>
+          }
+        >
+          <form onSubmit={handleGenerateAI} className="panel-card" style={{ background: "var(--bg-canvas)" }}>
+            <div className="field">
+              <label htmlFor="gen-topic">Topic / Syllabus Area</label>
+              <input
+                id="gen-topic"
+                className="input"
+                placeholder="e.g., Graph BFS/DFS, SQL joins, Sliding window"
+                value={genForm.topic}
+                onChange={(e) => setGenForm({ ...genForm, topic: e.target.value })}
+                required
+              />
             </div>
-          </div>
-        </div>
+            <div className="form-grid-3">
+              <div className="field">
+                <label htmlFor="gen-type">Type</label>
+                <select
+                  id="gen-type"
+                  className="select"
+                  value={genForm.type}
+                  onChange={(e) =>
+                    setGenForm({ ...genForm, type: e.target.value as "CODING" | "MCQ" | "MIXED" })
+                  }
+                >
+                  <option value="MIXED">Mixed</option>
+                  <option value="CODING">Coding only</option>
+                  <option value="MCQ">MCQ only</option>
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="gen-diff">Difficulty</label>
+                <select
+                  id="gen-diff"
+                  className="select"
+                  value={genForm.difficulty}
+                  onChange={(e) =>
+                    setGenForm({ ...genForm, difficulty: e.target.value as "EASY" | "MEDIUM" | "HARD" })
+                  }
+                >
+                  <option value="EASY">Easy</option>
+                  <option value="MEDIUM">Medium</option>
+                  <option value="HARD">Hard</option>
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="gen-count">Count (1–5)</label>
+                <input
+                  id="gen-count"
+                  type="number"
+                  min={1}
+                  max={5}
+                  className="input tabular"
+                  value={genForm.count}
+                  onChange={(e) => setGenForm({ ...genForm, count: Number(e.target.value) })}
+                />
+              </div>
+            </div>
+            <div className="toolbar-group" style={{ justifyContent: "space-between" }}>
+              <select
+                className="select-sm"
+                aria-label="Default programming language"
+                value={genForm.default_language_id}
+                onChange={(e) => setGenForm({ ...genForm, default_language_id: Number(e.target.value) })}
+              >
+                {LANGUAGES.map((l) => (
+                  <option key={l.id} value={l.id}>
+                    {l.label}
+                  </option>
+                ))}
+              </select>
+              <button type="submit" className="btn btn-primary" aria-busy={generating} disabled={generating}>
+                <Sparkles size={13} />
+                {generating ? "Generating..." : "Generate Drafts"}
+              </button>
+            </div>
+          </form>
+
+          {genDrafts.length > 0 && (
+            <>
+              <div className="panel-card-head" style={{ marginBottom: 8 }}>
+                <h3>Generated Drafts</h3>
+                {genModel && <span className="tag mono">{genModel}</span>}
+              </div>
+              {genDrafts.map((d, idx) => (
+                <div key={idx} className="compact-row">
+                  <label className="checkbox-row" style={{ alignItems: "flex-start", width: "100%" }}>
+                    <input
+                      type="checkbox"
+                      style={{ marginTop: 3 }}
+                      checked={d.selected}
+                      onChange={(e) =>
+                        setGenDrafts((prev) =>
+                          prev.map((item, i) => (i === idx ? { ...item, selected: e.target.checked } : item)),
+                        )
+                      }
+                    />
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div className="toolbar-group" style={{ marginBottom: 6 }}>
+                        <span className={d.type === "MCQ" ? "tag tag-accent" : "tag tag-success"}>{d.type}</span>
+                        <strong>{d.title}</strong>
+                        <span className="tag tabular">{d.points} pts</span>
+                      </div>
+                      <MarkdownText text={d.prompt} />
+                    </div>
+                  </label>
+                </div>
+              ))}
+            </>
+          )}
+        </Modal>
       )}
 
       {/* Modal: Inspect Submission */}
       {inspectSession && (
-        <div className="modal-backdrop" onClick={() => setInspectSession(null)}>
-          <div className="modal-card wide" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-head">
-              <h3>
-                Submission · <span className="mono">{inspectSession.roll_number}</span>
-              </h3>
-              <button type="button" className="btn-icon" onClick={() => setInspectSession(null)}>
-                <X size={15} />
-              </button>
-            </div>
-            <div className="modal-body">
-              {lastGradeResult && lastGradeResult.session_id === inspectSession.id && (
-                <div className="panel-card" style={{ background: "var(--bg-canvas)" }}>
-                  <div className="panel-card-head">
-                    <h3>Grading Breakdown</h3>
-                    <span className="tag tag-success tabular">
-                      {lastGradeResult.score.toFixed(1)} / {lastGradeResult.max_score.toFixed(1)}
-                    </span>
-                  </div>
-                  <div className="table-wrap">
-                    <table className="data-table">
-                      <thead>
-                        <tr>
-                          <th>Question</th>
-                          <th>Type</th>
-                          <th>Status</th>
-                          <th>Tests</th>
-                          <th>Score</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {lastGradeResult.results.map((r) => (
-                          <tr key={r.question_id}>
-                            <td>{r.title}</td>
-                            <td>
-                              <span className="tag">{r.type}</span>
-                            </td>
-                            <td>
-                              <span className={statusTagClass(r.status)}>{r.status}</span>
-                            </td>
-                            <td className="tabular">
-                              {r.passed_tests} / {r.total_tests}
-                            </td>
-                            <td className="tabular">
-                              {r.score_awarded.toFixed(1)} / {r.max_points}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              )}
-
-              {questions.map((q, idx) => {
-                const ans = inspectSession.answers?.[q.id];
-                const selectedOpt = q.options?.find((o) => o.id === ans?.selected_option_id);
-                return (
-                  <div key={q.id} className="panel-card" style={{ background: "var(--bg-canvas)" }}>
-                    <div className="panel-card-head">
-                      <h3>
-                        Q{idx + 1}. {q.title}
-                      </h3>
-                      <span className={q.type === "MCQ" ? "tag tag-accent" : "tag tag-success"}>{q.type}</span>
-                    </div>
-                    {q.type === "MCQ" ? (
-                      <div style={{ fontSize: 13 }}>
-                        {selectedOpt ? (
-                          <span className={selectedOpt.is_correct ? "tag tag-success" : "tag tag-danger"}>
-                            {selectedOpt.label}: {selectedOpt.body}
-                          </span>
-                        ) : (
-                          <span style={{ color: "var(--fg-subtle)" }}>Unanswered</span>
-                        )}
-                      </div>
-                    ) : (
-                      <pre
-                        className="console-pre"
-                        style={{
-                          background: "var(--bg-inset)",
-                          padding: 10,
-                          border: "1px solid var(--border-default)",
-                        }}
-                      >
-                        {ans?.code || "(no code submitted)"}
-                      </pre>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-            <div className="modal-foot">
+        <Modal
+          title={`Submission · ${inspectSession.roll_number}`}
+          wide
+          onClose={() => setInspectSession(null)}
+          footer={
+            <>
               <button
                 type="button"
                 className="btn btn-primary"
+                aria-busy={gradingId === inspectSession.id}
                 disabled={gradingId === inspectSession.id}
                 onClick={() => void handleGradeSession(inspectSession.id)}
               >
@@ -1972,10 +2573,335 @@ export default function App() {
               <button type="button" className="btn" onClick={() => setInspectSession(null)}>
                 Close
               </button>
+            </>
+          }
+        >
+          {lastGradeResult && lastGradeResult.session_id === inspectSession.id && (
+            <div className="panel-card" style={{ background: "var(--bg-canvas)" }}>
+              <div className="panel-card-head">
+                <h3>Grading Breakdown</h3>
+                <span className="tag tag-success tabular">
+                  {lastGradeResult.score.toFixed(1)} / {lastGradeResult.max_score.toFixed(1)}
+                </span>
+              </div>
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Question</th>
+                      <th>Type</th>
+                      <th>Status</th>
+                      <th>Tests</th>
+                      <th>Score</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {lastGradeResult.results.map((r) => (
+                      <tr key={r.question_id}>
+                        <td>{r.title}</td>
+                        <td>
+                          <span className="tag">{r.type}</span>
+                        </td>
+                        <td>
+                          <span className={statusTagClass(r.status)}>{r.status}</span>
+                        </td>
+                        <td className="tabular">
+                          {r.passed_tests} / {r.total_tests}
+                        </td>
+                        <td className="tabular">
+                          {r.score_awarded.toFixed(1)} / {r.max_points}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
-          </div>
-        </div>
+          )}
+
+          {questions.map((q, idx) => {
+            const ans = inspectSession.answers?.[q.id];
+            const selectedOpt = q.options?.find((o) => o.id === ans?.selected_option_id);
+            return (
+              <div key={q.id} className="panel-card" style={{ background: "var(--bg-canvas)" }}>
+                <div className="panel-card-head">
+                  <h3>
+                    Q{idx + 1}. {q.title}
+                  </h3>
+                  <span className={q.type === "MCQ" ? "tag tag-accent" : "tag tag-success"}>{q.type}</span>
+                </div>
+                {q.type === "MCQ" ? (
+                  <div style={{ fontSize: 13 }}>
+                    {selectedOpt ? (
+                      <span className={selectedOpt.is_correct ? "tag tag-success" : "tag tag-danger"}>
+                        {selectedOpt.label}: {selectedOpt.body}
+                      </span>
+                    ) : (
+                      <span style={{ color: "var(--fg-subtle)" }}>Unanswered</span>
+                    )}
+                  </div>
+                ) : (
+                  <pre
+                    className="console-pre"
+                    style={{
+                      background: "var(--bg-inset)",
+                      padding: 10,
+                      border: "1px solid var(--border-default)",
+                    }}
+                  >
+                    {ans?.code || "(no code submitted)"}
+                  </pre>
+                )}
+              </div>
+            );
+          })}
+        </Modal>
       )}
+
+      {/* Modal: Unsaved Changes Guard */}
+      {pendingNav && (
+        <Modal
+          title="Unsaved Changes"
+          onClose={() => setPendingNav(null)}
+          footer={
+            <>
+              <button type="button" className="btn" onClick={() => setPendingNav(null)}>
+                Stay &amp; Edit
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={() => {
+                  const action = pendingNav.run;
+                  setPendingNav(null);
+                  setQDirty(false);
+                  setSettingsDirty(false);
+                  action();
+                }}
+              >
+                Discard Changes
+              </button>
+            </>
+          }
+        >
+          <p style={{ margin: 0, color: "var(--fg-muted)" }}>{pendingNav.label}</p>
+        </Modal>
+      )}
+
+      {/* Modal: High-Stakes Delete Assessment (type-to-confirm) */}
+      {deleteExamModalOpen && selectedExam && (
+        <Modal
+          title="Delete Assessment Permanently"
+          onClose={() => !deletingExam && setDeleteExamModalOpen(false)}
+          footer={
+            <>
+              <button
+                type="button"
+                className="btn"
+                disabled={deletingExam}
+                onClick={() => setDeleteExamModalOpen(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                aria-busy={deletingExam}
+                disabled={
+                  deletingExam ||
+                  (deleteConfirmText.trim().toLowerCase() !== (selectedExam.code || "").trim().toLowerCase() &&
+                    deleteConfirmText.trim().toLowerCase() !== selectedExam.title.trim().toLowerCase())
+                }
+                onClick={() => void handleDeleteExam()}
+              >
+                {deletingExam ? "Deleting..." : "Permanently Delete"}
+              </button>
+            </>
+          }
+        >
+          <div className="alert alert-danger" role="alert">
+            This permanently deletes <strong>{selectedExam.title}</strong>, including all{" "}
+            <strong>{selectedExam.question_count}</strong> question(s),{" "}
+            <strong>{selectedExam.session_count}</strong> student session(s), graded results, and AI audit logs. This
+            cannot be undone.
+          </div>
+          <div className="field" style={{ marginBottom: 0 }}>
+            <label htmlFor="delete-confirm-input">
+              Type <span className="mono">{selectedExam.code || selectedExam.title}</span> to confirm
+            </label>
+            <input
+              id="delete-confirm-input"
+              className="input mono"
+              placeholder={selectedExam.code || selectedExam.title}
+              value={deleteConfirmText}
+              onChange={(e) => setDeleteConfirmText(e.target.value)}
+            />
+          </div>
+        </Modal>
+      )}
+
+      {/* Modal: Graceful Mid-Session Re-Authentication */}
+      {reauthOpen && (
+        <Modal
+          title="Session Expired"
+          onClose={() => {}}
+          footer={
+            <button
+              type="submit"
+              form="reauth-form"
+              className="btn btn-primary"
+              aria-busy={reauthing}
+              disabled={reauthing}
+            >
+              {reauthing ? "Verifying..." : "Restore Session"}
+            </button>
+          }
+        >
+          <p style={{ margin: "0 0 12px", color: "var(--fg-muted)" }}>
+            Your faculty session expired. Re-enter your access key to continue without losing unsaved edits.
+          </p>
+          <form id="reauth-form" onSubmit={handleReauth}>
+            <div className="field" style={{ marginBottom: 0 }}>
+              <label htmlFor="reauth-key-input">Access Key</label>
+              <input
+                id="reauth-key-input"
+                type="password"
+                className="input"
+                value={reauthKey}
+                onChange={(e) => setReauthKey(e.target.value)}
+                required
+              />
+            </div>
+            {reauthError && (
+              <div className="field-error" role="alert">
+                {reauthError}
+              </div>
+            )}
+          </form>
+        </Modal>
+      )}
+
+      <CommandPalette
+        open={cmdOpen}
+        onClose={() => setCmdOpen(false)}
+        commands={((): CommandItem[] => {
+          const items: CommandItem[] = [
+            {
+              id: "new-exam",
+              label: "New Assessment",
+              group: "Create",
+              icon: <Plus size={13} />,
+              run: () => setShowNewExamModal(true),
+            },
+            {
+              id: "toggle-sidebar",
+              label: sidebarCollapsed ? "Show Assessments Sidebar" : "Hide Assessments Sidebar",
+              group: "View",
+              icon: <PanelLeftOpen size={13} />,
+              run: () => setSidebarCollapsed((v) => !v),
+            },
+            {
+              id: "toggle-preview",
+              label: showPreview ? "Hide Student Preview" : "Show Student Preview",
+              group: "View",
+              icon: <Eye size={13} />,
+              run: () => setShowPreview((v) => !v),
+            },
+            {
+              id: "toggle-live",
+              label: liveEnabled ? "Pause Live Updates" : "Resume Live Updates",
+              group: "View",
+              icon: <Radio size={13} />,
+              run: () => setLiveEnabled((v) => !v),
+            },
+          ];
+          if (selectedExam) {
+            items.push(
+              {
+                id: "copy-code",
+                label: "Copy Exam Code",
+                group: "Exam",
+                hint: selectedExam.code,
+                icon: <Copy size={13} />,
+                run: () => handleCopyCode(selectedExam.code || selectedExam.id),
+              },
+              {
+                id: "add-coding",
+                label: "New Coding Question",
+                group: "Create",
+                icon: <Code2 size={13} />,
+                run: () => {
+                  setTab("questions");
+                  startNewQuestion("CODING");
+                },
+              },
+              {
+                id: "add-mcq",
+                label: "New MCQ Question",
+                group: "Create",
+                icon: <ListChecks size={13} />,
+                run: () => {
+                  setTab("questions");
+                  startNewQuestion("MCQ");
+                },
+              },
+              {
+                id: "ai-gen",
+                label: "Generate Questions with AI",
+                group: "Create",
+                icon: <Sparkles size={13} />,
+                run: () => setShowGenModal(true),
+              },
+              {
+                id: "tab-questions",
+                label: "Go to Questions",
+                group: "Tab",
+                icon: <FileText size={13} />,
+                run: () => setTab("questions"),
+              },
+              {
+                id: "tab-submissions",
+                label: "Go to Submissions",
+                group: "Tab",
+                icon: <Users size={13} />,
+                run: () => setTab("submissions"),
+              },
+              {
+                id: "tab-audit",
+                label: "Go to Audit Logs",
+                group: "Tab",
+                icon: <ShieldAlert size={13} />,
+                run: () => setTab("audit"),
+              },
+              {
+                id: "tab-settings",
+                label: "Go to Settings",
+                group: "Tab",
+                icon: <Settings size={13} />,
+                run: () => setTab("settings"),
+              },
+            );
+          }
+          for (const ex of exams) {
+            items.push({
+              id: `exam-${ex.id}`,
+              label: ex.title,
+              group: "Switch",
+              hint: ex.code,
+              run: () => {
+                if (ex.id !== selectedExamId) {
+                  guardUnsaved(qDirty || settingsDirty, "Discard unsaved changes before switching assessments?", () =>
+                    setSelectedExamId(ex.id),
+                  );
+                }
+              },
+            });
+          }
+          return items;
+        })()}
+      />
+
+      <ToastStack items={toasts} onDismiss={dismissToast} />
     </div>
   );
 }

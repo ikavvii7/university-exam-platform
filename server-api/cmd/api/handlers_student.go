@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,6 +28,13 @@ type judge0Result struct {
 	} `json:"status"`
 }
 
+func (a *App) judge0Client() *http.Client {
+	if a.Judge0HTTPClient != nil {
+		return a.Judge0HTTPClient
+	}
+	return a.HTTPClient
+}
+
 func (a *App) executeOnJudge0(ctx context.Context, sourceCode string, languageID int, stdin string) (*judge0Result, int, error) {
 	payload, err := json.Marshal(map[string]any{
 		"source_code":    sourceCode,
@@ -38,36 +46,80 @@ func (a *App) executeOnJudge0(ctx context.Context, sourceCode string, languageID
 		return nil, http.StatusInternalServerError, err
 	}
 
-	outReq, err := http.NewRequestWithContext(
-		ctx,
-		http.MethodPost,
-		a.Judge0URL+"/submissions?base64_encoded=false&wait=true",
-		bytes.NewReader(payload),
-	)
-	if err != nil {
-		return nil, http.StatusInternalServerError, err
-	}
-	outReq.Header.Set("Content-Type", "application/json")
+	var result *judge0Result
+	var statusCode = http.StatusBadGateway
 
-	resp, err := a.HTTPClient.Do(outReq)
-	if err != nil {
-		return nil, http.StatusBadGateway, err
-	}
-	defer resp.Body.Close()
+	run := func(callCtx context.Context) error {
+		const maxAttempts = 2
+		for attempt := 0; attempt < maxAttempts; attempt++ {
+			outReq, reqErr := http.NewRequestWithContext(
+				callCtx,
+				http.MethodPost,
+				a.Judge0URL+"/submissions?base64_encoded=false&wait=true",
+				bytes.NewReader(payload),
+			)
+			if reqErr != nil {
+				statusCode = http.StatusInternalServerError
+				return reqErr
+			}
+			outReq.Header.Set("Content-Type", "application/json")
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, http.StatusBadGateway, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, resp.StatusCode, errors.New(string(body))
+			resp, doErr := a.judge0Client().Do(outReq)
+			if doErr != nil {
+				if attempt+1 < maxAttempts && !errors.Is(doErr, context.Canceled) {
+					if sleepErr := sleepWithContext(callCtx, jitterDuration(200*time.Millisecond, attempt)); sleepErr != nil {
+						return sleepErr
+					}
+					continue
+				}
+				statusCode = http.StatusBadGateway
+				return doErr
+			}
+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+			_ = resp.Body.Close()
+			if readErr != nil {
+				statusCode = http.StatusBadGateway
+				return readErr
+			}
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				var res judge0Result
+				if uErr := json.Unmarshal(body, &res); uErr != nil {
+					statusCode = http.StatusBadGateway
+					return uErr
+				}
+				result = &res
+				statusCode = http.StatusOK
+				return nil
+			}
+			if isTransientStatus(resp.StatusCode) && attempt+1 < maxAttempts {
+				slog.Warn("judge0 transient non-2xx; retrying", "status", resp.StatusCode, "attempt", attempt+1)
+				if sleepErr := sleepWithContext(callCtx, jitterDuration(200*time.Millisecond, attempt)); sleepErr != nil {
+					return sleepErr
+				}
+				continue
+			}
+			statusCode = resp.StatusCode
+			return errors.New("judge0 execution failed")
+		}
+		return errors.New("judge0 exhausted retries")
 	}
 
-	var res judge0Result
-	if err := json.Unmarshal(body, &res); err != nil {
-		return nil, http.StatusBadGateway, err
+	var execErr error
+	if a.Judge0Breaker != nil {
+		execErr = a.Judge0Breaker.Execute(ctx, run)
+		if errors.Is(execErr, errCircuitOpen) {
+			return nil, http.StatusServiceUnavailable, execErr
+		}
+		if errors.Is(execErr, errBulkheadFull) {
+			return nil, http.StatusTooManyRequests, execErr
+		}
+	} else {
+		execErr = run(ctx)
 	}
-	return &res, http.StatusOK, nil
+	if execErr != nil {
+		return nil, statusCode, execErr
+	}
+	return result, statusCode, nil
 }
 
 func normalizeOutput(s string) string {
@@ -98,6 +150,9 @@ func (a *App) loadQuestionsForStudent(ctx context.Context, examID string) ([]Que
 	defer rows.Close()
 
 	questions := make([]QuestionDTO, 0)
+	byID := make(map[string]int)
+	mcqIDs := make([]string, 0)
+	codingIDs := make([]string, 0)
 	for rows.Next() {
 		var q QuestionDTO
 		if err := rows.Scan(
@@ -108,54 +163,73 @@ func (a *App) loadQuestionsForStudent(ctx context.Context, examID string) ([]Que
 		}
 		q.Options = []MCQOptionDTO{}
 		q.TestCases = []TestCaseDTO{}
+		byID[q.ID] = len(questions)
+		if q.Type == "MCQ" {
+			mcqIDs = append(mcqIDs, q.ID)
+		} else {
+			codingIDs = append(codingIDs, q.ID)
+		}
 		questions = append(questions, q)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 
-	for i := range questions {
-		q := &questions[i]
-		if q.Type == "MCQ" {
-			// NEVER expose is_correct to student clients.
-			oRows, err := a.DB.Query(ctx, `
-				select id, order_index, label, body
-				from mcq_options
-				where question_id = $1::uuid
-				order by order_index asc, id asc
-			`, q.ID)
-			if err != nil {
+	// Batch-load MCQ options (never expose is_correct) — eliminates N+1 queries.
+	if len(mcqIDs) > 0 {
+		oRows, err := a.DB.Query(ctx, `
+			select question_id, id, order_index, label, body
+			from mcq_options
+			where question_id = any($1::uuid[])
+			order by question_id, order_index asc, id asc
+		`, mcqIDs)
+		if err != nil {
+			return nil, err
+		}
+		for oRows.Next() {
+			var qid string
+			var opt MCQOptionDTO
+			if err := oRows.Scan(&qid, &opt.ID, &opt.OrderIndex, &opt.Label, &opt.Body); err != nil {
+				oRows.Close()
 				return nil, err
 			}
-			for oRows.Next() {
-				var opt MCQOptionDTO
-				if err := oRows.Scan(&opt.ID, &opt.OrderIndex, &opt.Label, &opt.Body); err != nil {
-					oRows.Close()
-					return nil, err
-				}
-				q.Options = append(q.Options, opt)
+			if idx, ok := byID[qid]; ok {
+				questions[idx].Options = append(questions[idx].Options, opt)
 			}
-			oRows.Close()
-		} else {
-			// Only expose public (non-hidden) test cases to students.
-			tRows, err := a.DB.Query(ctx, `
-				select id, order_index, input, expected_output, is_hidden, points
-				from test_cases
-				where question_id = $1::uuid and is_hidden = false
-				order by order_index asc, id asc
-			`, q.ID)
-			if err != nil {
+		}
+		oErr := oRows.Err()
+		oRows.Close()
+		if oErr != nil {
+			return nil, oErr
+		}
+	}
+
+	// Batch-load ONLY public (non-hidden) test cases — eliminates N+1 queries.
+	if len(codingIDs) > 0 {
+		tRows, err := a.DB.Query(ctx, `
+			select question_id, id, order_index, input, expected_output, is_hidden, points
+			from test_cases
+			where question_id = any($1::uuid[]) and is_hidden = false
+			order by question_id, order_index asc, id asc
+		`, codingIDs)
+		if err != nil {
+			return nil, err
+		}
+		for tRows.Next() {
+			var qid string
+			var tc TestCaseDTO
+			if err := tRows.Scan(&qid, &tc.ID, &tc.OrderIndex, &tc.Input, &tc.ExpectedOutput, &tc.IsHidden, &tc.Points); err != nil {
+				tRows.Close()
 				return nil, err
 			}
-			for tRows.Next() {
-				var tc TestCaseDTO
-				if err := tRows.Scan(&tc.ID, &tc.OrderIndex, &tc.Input, &tc.ExpectedOutput, &tc.IsHidden, &tc.Points); err != nil {
-					tRows.Close()
-					return nil, err
-				}
-				q.TestCases = append(q.TestCases, tc)
+			if idx, ok := byID[qid]; ok {
+				questions[idx].TestCases = append(questions[idx].TestCases, tc)
 			}
-			tRows.Close()
+		}
+		tErr := tRows.Err()
+		tRows.Close()
+		if tErr != nil {
+			return nil, tErr
 		}
 	}
 
@@ -383,18 +457,27 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	clientIP := extractClientIP(r)
+	sessionToken, err := generateOpaqueToken(32)
+	if err != nil {
+		slog.Error("failed to generate session token", "err", err)
+		http.Error(w, "failed to create session", http.StatusInternalServerError)
+		return
+	}
+	tokenHash := hashToken(sessionToken)
+	tokenExp := now.Add(time.Duration(exam.DurationMinutes)*time.Minute + studentTokenGraceTTL)
+
 	var sessionID string
 	var aiPromptsUsed int
 	var startedAt time.Time
 	var rawAnswers []byte
 	err = a.DB.QueryRow(r.Context(), `
-		insert into exam_sessions (exam_id, roll_number, client_ip, windows_user)
-		values ($1::uuid, $2, $3::inet, $4)
+		insert into exam_sessions (exam_id, roll_number, client_ip, windows_user, session_token_hash, token_expires_at)
+		values ($1::uuid, $2, $3::inet, $4, $5, $6)
 		on conflict (exam_id, roll_number)
-		do update set updated_at = now()
+		do update set updated_at = now(), session_token_hash = excluded.session_token_hash, token_expires_at = excluded.token_expires_at
 		where exam_sessions.client_ip = $3::inet and exam_sessions.status = 'IN_PROGRESS'
 		returning id, ai_prompts_used, started_at, answers_json
-	`, exam.ID, req.RollNumber, clientIP, req.WindowsUser).Scan(&sessionID, &aiPromptsUsed, &startedAt, &rawAnswers)
+	`, exam.ID, req.RollNumber, clientIP, req.WindowsUser, tokenHash, tokenExp).Scan(&sessionID, &aiPromptsUsed, &startedAt, &rawAnswers)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			http.Error(w, "Session locked to another terminal or already submitted", http.StatusConflict)
@@ -430,8 +513,9 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"session_id":       sessionID,
-		"exam_id":          exam.ID,
+		"session_id":           sessionID,
+		"session_token":        sessionToken,
+		"exam_id":              exam.ID,
 		"exam_code":        exam.Code,
 		"exam_title":       exam.Title,
 		"exam_description": exam.Description,
@@ -473,13 +557,13 @@ func (a *App) handleSaveAnswers(w http.ResponseWriter, r *http.Request) {
 	}
 
 	clientIP := extractClientIP(r)
-	session, err := a.loadActiveSession(r.Context(), req.SessionID, clientIP)
+	session, err := a.loadActiveSession(r.Context(), req.SessionID, extractBearerToken(r), clientIP)
 	if err != nil {
 		if isInvalidUUID(err) {
 			http.Error(w, "invalid session_id", http.StatusBadRequest)
 			return
 		}
-		if errors.Is(err, pgx.ErrNoRows) {
+		if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, errUnauthorizedSession) {
 			http.Error(w, "invalid, expired, or unauthorized session", http.StatusUnauthorized)
 			return
 		}
@@ -493,22 +577,49 @@ func (a *App) handleSaveAnswers(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var savedAt time.Time
-	err = a.DB.QueryRow(r.Context(), `
-		update exam_sessions
-		set answers_json = $2::jsonb,
-		    updated_at = now()
-		where id = $1::uuid
-		  and client_ip = $3::inet
-		  and status = 'IN_PROGRESS'
-		returning updated_at
-	`, req.SessionID, req.Answers, clientIP).Scan(&savedAt)
+	var version int
+	ifMatch := strings.Trim(strings.TrimSpace(r.Header.Get("If-Match")), "\"")
+	if ifMatch != "" {
+		expectedVer, vErr := strconv.Atoi(ifMatch)
+		if vErr != nil || expectedVer < 1 {
+			writeProblem(w, r, http.StatusBadRequest, "invalid_if_match", "If-Match header must be a positive integer version")
+			return
+		}
+		err = a.DB.QueryRow(r.Context(), `
+			update exam_sessions
+			set answers_json = $2::jsonb,
+			    version = version + 1,
+			    updated_at = now()
+			where id = $1::uuid
+			  and client_ip = $3::inet
+			  and status = 'IN_PROGRESS'
+			  and version = $4
+			returning updated_at, version
+		`, req.SessionID, req.Answers, clientIP, expectedVer).Scan(&savedAt, &version)
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeProblem(w, r, http.StatusPreconditionFailed, "version_conflict", "Answers were updated by another request; reload and retry.")
+			return
+		}
+	} else {
+		err = a.DB.QueryRow(r.Context(), `
+			update exam_sessions
+			set answers_json = $2::jsonb,
+			    version = version + 1,
+			    updated_at = now()
+			where id = $1::uuid
+			  and client_ip = $3::inet
+			  and status = 'IN_PROGRESS'
+			returning updated_at, version
+		`, req.SessionID, req.Answers, clientIP).Scan(&savedAt, &version)
+	}
 	if err != nil {
 		slog.Error("failed to save answers", "err", err, "session_id", req.SessionID)
-		http.Error(w, "failed to save answers", http.StatusInternalServerError)
+		writeProblem(w, r, http.StatusInternalServerError, "save_failed", "Failed to save answers")
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{"saved_at": savedAt})
+	w.Header().Set("ETag", `"`+strconv.Itoa(version)+`"`)
+	writeJSON(w, http.StatusOK, map[string]any{"saved_at": savedAt, "version": version})
 }
 
 func (a *App) handleSubmitExam(w http.ResponseWriter, r *http.Request) {
@@ -534,58 +645,143 @@ func (a *App) handleSubmitExam(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	clientIP := extractClientIP(r)
-	var submittedAt time.Time
-	var examID string
-	var storedAnswers []byte
-	var err error
-	if len(req.Answers) > 0 {
-		err = a.DB.QueryRow(r.Context(), `
-			update exam_sessions
-			set answers_json = $2::jsonb,
-			    status = 'SUBMITTED',
-			    submitted_at = now(),
-			    updated_at = now()
-			where id = $1::uuid
-			  and client_ip = $3::inet
-			  and status = 'IN_PROGRESS'
-			returning exam_id, answers_json, submitted_at
-		`, req.SessionID, req.Answers, clientIP).Scan(&examID, &storedAnswers, &submittedAt)
-	} else {
-		err = a.DB.QueryRow(r.Context(), `
-			update exam_sessions
-			set status = 'SUBMITTED',
-			    submitted_at = now(),
-			    updated_at = now()
-			where id = $1::uuid
-			  and client_ip = $2::inet
-			  and status = 'IN_PROGRESS'
-			returning exam_id, answers_json, submitted_at
-		`, req.SessionID, clientIP).Scan(&examID, &storedAnswers, &submittedAt)
+	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if len(idemKey) > 128 {
+		http.Error(w, "Idempotency-Key too long", http.StatusBadRequest)
+		return
 	}
+	if idemKey != "" {
+		var cachedCode int
+		var cachedBody []byte
+		if cErr := a.DB.QueryRow(r.Context(), `
+			select status_code, response_body from idempotency_keys where key = $1 and endpoint = 'exam_submit'
+		`, idemKey).Scan(&cachedCode, &cachedBody); cErr == nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Idempotent-Replay", "true")
+			w.WriteHeader(cachedCode)
+			_, _ = w.Write(cachedBody)
+			return
+		}
+	}
+
+	clientIP := extractClientIP(r)
+	session, err := a.loadActiveSession(r.Context(), req.SessionID, extractBearerToken(r), clientIP)
 	if err != nil {
 		if isInvalidUUID(err) {
 			http.Error(w, "invalid session_id", http.StatusBadRequest)
+			return
+		}
+		if errors.Is(err, errUnauthorizedSession) {
+			http.Error(w, "unauthorized session token", http.StatusUnauthorized)
 			return
 		}
 		if errors.Is(err, pgx.ErrNoRows) {
 			http.Error(w, "session not found, unauthorized, or already submitted", http.StatusConflict)
 			return
 		}
+		slog.Error("session lookup error in submit", "err", err)
+		http.Error(w, "failed to verify session", http.StatusInternalServerError)
+		return
+	}
+
+	tx, err := a.DB.Begin(r.Context())
+	if err != nil {
+		writeProblem(w, r, http.StatusInternalServerError, "db_error", "Database error")
+		return
+	}
+	defer tx.Rollback(r.Context())
+
+	// Pessimistic row lock prevents race conditions between concurrent autosaves and double-submits.
+	var lockedStatus string
+	var existingAnswers []byte
+	lockErr := tx.QueryRow(r.Context(), `
+		select status, answers_json
+		from exam_sessions
+		where id = $1::uuid and client_ip = $2::inet
+		for update
+	`, req.SessionID, clientIP).Scan(&lockedStatus, &existingAnswers)
+	if lockErr != nil {
+		if isInvalidUUID(lockErr) {
+			writeProblem(w, r, http.StatusBadRequest, "invalid_session_id", "Invalid session_id")
+			return
+		}
+		writeProblem(w, r, http.StatusConflict, "session_not_found", "Session not found, unauthorized, or already submitted")
+		return
+	}
+	if lockedStatus != "IN_PROGRESS" {
+		writeProblem(w, r, http.StatusConflict, "already_submitted", "This assessment has already been submitted")
+		return
+	}
+
+	var submittedAt time.Time
+	storedAnswers := existingAnswers
+	if len(req.Answers) > 0 {
+		err = tx.QueryRow(r.Context(), `
+			update exam_sessions
+			set answers_json = $2::jsonb,
+			    status = 'SUBMITTED',
+			    submitted_at = now(),
+			    version = version + 1,
+			    updated_at = now()
+			where id = $1::uuid
+			returning answers_json, submitted_at
+		`, req.SessionID, req.Answers).Scan(&storedAnswers, &submittedAt)
+	} else {
+		err = tx.QueryRow(r.Context(), `
+			update exam_sessions
+			set status = 'SUBMITTED',
+			    submitted_at = now(),
+			    version = version + 1,
+			    updated_at = now()
+			where id = $1::uuid
+			returning answers_json, submitted_at
+		`, req.SessionID).Scan(&storedAnswers, &submittedAt)
+	}
+	if err != nil {
 		slog.Error("failed to submit exam", "err", err, "session_id", req.SessionID)
-		http.Error(w, "failed to submit exam", http.StatusInternalServerError)
+		writeProblem(w, r, http.StatusInternalServerError, "submit_failed", "Failed to submit exam")
+		return
+	}
+
+	respPayload := map[string]any{
+		"status":       "SUBMITTED",
+		"submitted_at": submittedAt,
+	}
+	if idemKey != "" {
+		if bodyBytes, mErr := json.Marshal(respPayload); mErr == nil {
+			if _, iErr := tx.Exec(r.Context(), `
+				insert into idempotency_keys (key, endpoint, status_code, response_body)
+				values ($1, 'exam_submit', $2, $3::jsonb)
+				on conflict (key) do nothing
+			`, idemKey, http.StatusOK, bodyBytes); iErr != nil {
+				slog.Warn("failed to store idempotency key", "err", iErr)
+			}
+		}
+	}
+
+	// Transactional outbox: guarantees durable event publishing alongside DB commit.
+	if oErr := enqueueOutboxEvent(r.Context(), tx, "exam.submitted", req.SessionID, map[string]any{
+		"session_id":   req.SessionID,
+		"exam_id":      session.ExamID,
+		"submitted_at": submittedAt,
+	}); oErr != nil {
+		slog.Error("failed to enqueue exam.submitted outbox event", "err", oErr)
+		writeProblem(w, r, http.StatusInternalServerError, "submit_failed", "Failed to submit exam")
+		return
+	}
+
+	if err := tx.Commit(r.Context()); err != nil {
+		slog.Error("failed to commit submit", "err", err, "session_id", req.SessionID)
+		writeProblem(w, r, http.StatusInternalServerError, "submit_failed", "Failed to submit exam")
 		return
 	}
 
 	// Immediately auto-grade MCQs (fast, zero Judge0 latency); faculty can run full hidden coding grading.
-	if err := a.gradeMCQsForSession(r.Context(), req.SessionID, examID, storedAnswers); err != nil {
+	if err := a.gradeMCQsForSession(r.Context(), req.SessionID, session.ExamID, storedAnswers); err != nil {
 		slog.Warn("mcq auto-grade on submit failed", "err", err, "session_id", req.SessionID)
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":       "SUBMITTED",
-		"submitted_at": submittedAt,
-	})
+	writeJSON(w, http.StatusOK, respPayload)
 }
 
 func (a *App) handleCodeRun(w http.ResponseWriter, r *http.Request) {
@@ -610,13 +806,13 @@ func (a *App) handleCodeRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	clientIP := extractClientIP(r)
-	session, err := a.loadActiveSession(r.Context(), req.SessionID, clientIP)
+	session, err := a.loadActiveSession(r.Context(), req.SessionID, extractBearerToken(r), clientIP)
 	if err != nil {
 		if isInvalidUUID(err) {
 			http.Error(w, "invalid session_id", http.StatusBadRequest)
 			return
 		}
-		if errors.Is(err, pgx.ErrNoRows) {
+		if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, errUnauthorizedSession) {
 			http.Error(w, "invalid, expired, or unauthorized session", http.StatusUnauthorized)
 			return
 		}
@@ -633,42 +829,21 @@ func (a *App) handleCodeRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	judgePayload, err := json.Marshal(map[string]any{
-		"source_code":    req.SourceCode,
-		"language_id":    req.LanguageID,
-		"stdin":          req.Stdin,
-		"enable_network": false,
-	})
+	res, statusCode, err := a.executeOnJudge0(r.Context(), req.SourceCode, req.LanguageID, req.Stdin)
 	if err != nil {
-		http.Error(w, "failed to encode execution request", http.StatusInternalServerError)
+		slog.Error("judge0 request failed", "err", err, "status", statusCode)
+		if errors.Is(err, errCircuitOpen) {
+			writeProblem(w, r, http.StatusServiceUnavailable, "judge0_circuit_open", "Execution engine temporarily unavailable; please retry shortly.")
+			return
+		}
+		if errors.Is(err, errBulkheadFull) {
+			writeProblem(w, r, http.StatusTooManyRequests, "judge0_busy", "Execution engine is busy; please retry in a moment.")
+			return
+		}
+		writeProblem(w, r, http.StatusBadGateway, "judge0_unavailable", "Judge0 execution engine unavailable")
 		return
 	}
-
-	outReq, err := http.NewRequestWithContext(
-		r.Context(),
-		http.MethodPost,
-		a.Judge0URL+"/submissions?base64_encoded=false&wait=true",
-		bytes.NewReader(judgePayload),
-	)
-	if err != nil {
-		http.Error(w, "failed to create execution request", http.StatusInternalServerError)
-		return
-	}
-	outReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := a.HTTPClient.Do(outReq)
-	if err != nil {
-		slog.Error("judge0 request failed", "err", err)
-		http.Error(w, "Judge0 execution engine unavailable", http.StatusBadGateway)
-		return
-	}
-	defer resp.Body.Close()
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(resp.StatusCode)
-	if _, err := io.Copy(w, resp.Body); err != nil {
-		slog.Error("failed to stream judge0 response", "err", err)
-	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (a *App) handleRunPublicTests(w http.ResponseWriter, r *http.Request) {
@@ -698,7 +873,7 @@ func (a *App) handleRunPublicTests(w http.ResponseWriter, r *http.Request) {
 	}
 
 	clientIP := extractClientIP(r)
-	session, err := a.loadActiveSession(r.Context(), req.SessionID, clientIP)
+	session, err := a.loadActiveSession(r.Context(), req.SessionID, extractBearerToken(r), clientIP)
 	if err != nil {
 		http.Error(w, "invalid, expired, or unauthorized session", http.StatusUnauthorized)
 		return
@@ -819,13 +994,13 @@ func (a *App) handleAIHint(w http.ResponseWriter, r *http.Request) {
 	}
 
 	clientIP := extractClientIP(r)
-	session, err := a.loadActiveSession(r.Context(), req.SessionID, clientIP)
+	session, err := a.loadActiveSession(r.Context(), req.SessionID, extractBearerToken(r), clientIP)
 	if err != nil {
 		if isInvalidUUID(err) {
 			http.Error(w, "invalid session_id", http.StatusBadRequest)
 			return
 		}
-		if errors.Is(err, pgx.ErrNoRows) {
+		if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, errUnauthorizedSession) {
 			http.Error(w, "invalid, expired, or unauthorized session", http.StatusUnauthorized)
 			return
 		}

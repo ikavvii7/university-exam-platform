@@ -15,7 +15,6 @@ import {
   Sparkles,
   Terminal,
   Trash2,
-  X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -40,6 +39,7 @@ import {
   type RunTestsResponse,
 } from "../types";
 import { MarkdownText } from "./MarkdownText";
+import { Modal } from "./Modal";
 import { SplitHandle } from "./SplitHandles";
 
 const FALLBACK_QUESTION: Question = {
@@ -158,11 +158,23 @@ export function StudentExamView({ session, rollNumber, onExit }: StudentExamView
 
   const allowedLanguageIds = useMemo(() => allowedLanguages.map((l) => l.id), [allowedLanguages]);
 
+  const draftStorageKey = `uep_student_draft_v1:${session.session_id}`;
   const [activeIndex, setActiveIndex] = useState(0);
-  const [answers, setAnswers] = useState<AnswersMap>(() =>
-    normalizeAnswers(session.answers, loadedQuestions, allowedLanguageIds),
-  );
-  const [saveState, setSaveState] = useState<"dirty" | "saving" | "saved" | "error">("saved");
+  const [answers, setAnswers] = useState<AnswersMap>(() => {
+    const serverAnswers = normalizeAnswers(session.answers, loadedQuestions, allowedLanguageIds);
+    try {
+      const raw = localStorage.getItem(draftStorageKey);
+      if (!raw) return serverAnswers;
+      const localDraft = JSON.parse(raw) as Record<string, AnswerEntry>;
+      return normalizeAnswers({ ...serverAnswers, ...localDraft }, loadedQuestions, allowedLanguageIds);
+    } catch {
+      return serverAnswers;
+    }
+  });
+  const [saveState, setSaveState] = useState<"dirty" | "saving" | "saved" | "offline" | "error">("saved");
+  const [isOnline, setIsOnline] = useState(() => (typeof navigator === "undefined" ? true : navigator.onLine));
+  const submitIdempotencyKeyRef = useRef(`submit-${session.session_id}-${Date.now()}`);
+  const pendingSaveRef = useRef(false);
   const [lastSavedAt, setLastSavedAt] = useState(() =>
     new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
   );
@@ -252,21 +264,52 @@ export function StudentExamView({ session, rollNumber, onExit }: StudentExamView
 
   const persistAnswers = useCallback(
     async (override?: AnswersMap): Promise<boolean> => {
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        pendingSaveRef.current = true;
+        setSaveState("offline");
+        return false;
+      }
       setSaveState("saving");
       try {
-        const res = await saveStudentAnswers(session.session_id, override ?? answersRef.current);
+        const res = await saveStudentAnswers(
+          session.session_id,
+          override ?? answersRef.current,
+          session.session_token,
+        );
+        pendingSaveRef.current = false;
         setLastSavedAt(
           formatTime(res.saved_at) || new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
         );
         setSaveState("saved");
         return true;
       } catch {
-        setSaveState("error");
+        pendingSaveRef.current = true;
+        setSaveState(typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "error");
         return false;
       }
     },
-    [session.session_id],
+    [session.session_id, session.session_token],
   );
+
+  // Offline / reconnect sync listener: flush queued autosaves as soon as network returns.
+  useEffect(() => {
+    const onOnline = () => {
+      setIsOnline(true);
+      if (pendingSaveRef.current) {
+        void persistAnswers();
+      }
+    };
+    const onOffline = () => {
+      setIsOnline(false);
+      setSaveState("offline");
+    };
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, [persistAnswers]);
 
   const scheduleAutosave = useCallback(() => {
     setSaveState("dirty");
@@ -283,6 +326,31 @@ export function StudentExamView({ session, rollNumber, onExit }: StudentExamView
     };
   }, []);
 
+  // Auto-persist answer drafts locally so crashes/restarts never lose unsynced keystrokes.
+  useEffect(() => {
+    if (submittedAt) return;
+    const t = window.setTimeout(() => {
+      try {
+        localStorage.setItem(draftStorageKey, JSON.stringify(answers));
+      } catch {
+        // Ignore storage quota errors
+      }
+    }, 300);
+    return () => window.clearTimeout(t);
+  }, [answers, draftStorageKey, submittedAt]);
+
+  // Warn before closing/reloading when unsaved, offline, or failed-sync work exists.
+  useEffect(() => {
+    if (submittedAt) return;
+    if (saveState !== "dirty" && saveState !== "offline" && saveState !== "error") return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [submittedAt, saveState]);
+
   const handleSubmitExam = useCallback(async () => {
     if (autosaveTimerRef.current !== null) {
       window.clearTimeout(autosaveTimerRef.current);
@@ -291,7 +359,15 @@ export function StudentExamView({ session, rollNumber, onExit }: StudentExamView
     setSubmitting(true);
     setSubmitError("");
     try {
-      const res = await submitStudentExam(session.session_id, answersRef.current);
+      const res = await submitStudentExam(
+        session.session_id,
+        answersRef.current,
+        submitIdempotencyKeyRef.current,
+        session.session_token,
+      );
+      try {
+        localStorage.removeItem(draftStorageKey);
+      } catch {}
       setShowSubmitModal(false);
       setSubmittedAt(res.submitted_at || new Date().toISOString());
     } catch (err: any) {
@@ -299,7 +375,7 @@ export function StudentExamView({ session, rollNumber, onExit }: StudentExamView
     } finally {
       setSubmitting(false);
     }
-  }, [session.session_id]);
+  }, [session.session_id, session.session_token]);
 
   // Server-synced countdown tick
   useEffect(() => {
@@ -326,12 +402,15 @@ export function StudentExamView({ session, rollNumber, onExit }: StudentExamView
     setConsoleTab("output");
     setRunResult(null);
     try {
-      const data = await runStudentCode({
-        session_id: session.session_id,
-        source_code: entry.code,
-        language_id: entry.language_id,
-        stdin: stdinRef.current,
-      });
+      const data = await runStudentCode(
+        {
+          session_id: session.session_id,
+          source_code: entry.code,
+          language_id: entry.language_id,
+          stdin: stdinRef.current,
+        },
+        session.session_token,
+      );
       setRunResult(data);
     } catch (err: any) {
       setRunResult({
@@ -346,7 +425,7 @@ export function StudentExamView({ session, rollNumber, onExit }: StudentExamView
     } finally {
       setRunning(false);
     }
-  }, [session.session_id]);
+  }, [session.session_id, session.session_token]);
 
   const handleRunSampleTests = useCallback(async () => {
     const q = activeQuestionRef.current;
@@ -359,12 +438,15 @@ export function StudentExamView({ session, rollNumber, onExit }: StudentExamView
     setConsoleTab("tests");
     setTestResults(null);
     try {
-      const data = await runPublicTests({
-        session_id: session.session_id,
-        question_id: q.id,
-        source_code: entry.code,
-        language_id: entry.language_id,
-      });
+      const data = await runPublicTests(
+        {
+          session_id: session.session_id,
+          question_id: q.id,
+          source_code: entry.code,
+          language_id: entry.language_id,
+        },
+        session.session_token,
+      );
       setTestResults(data);
     } catch (err: any) {
       setConsoleTab("output");
@@ -380,7 +462,7 @@ export function StudentExamView({ session, rollNumber, onExit }: StudentExamView
     } finally {
       setRunningTests(false);
     }
-  }, [session.session_id]);
+  }, [session.session_id, session.session_token]);
 
   const handleRunCodeRef = useRef(handleRunCode);
   const persistRef = useRef(persistAnswers);
@@ -392,10 +474,6 @@ export function StudentExamView({ session, rollNumber, onExit }: StudentExamView
     if (submittedAt) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.ctrlKey || e.metaKey;
-      if (e.key === "Escape") {
-        setShowSubmitModal(false);
-        return;
-      }
       if (mod && e.key === "Enter") {
         e.preventDefault();
         void handleRunCodeRef.current();
@@ -521,13 +599,16 @@ export function StudentExamView({ session, rollNumber, onExit }: StudentExamView
     setAskingAi(true);
 
     try {
-      const data = await askAIHint({
-        session_id: session.session_id,
-        question_id: qid ?? undefined,
-        question: `${activeQuestion.title}\n${activeQuestion.prompt}`,
-        prompt: promptText,
-        code: activeQuestion.type === "CODING" ? activeAnswer.code : "",
-      });
+      const data = await askAIHint(
+        {
+          session_id: session.session_id,
+          question_id: qid ?? undefined,
+          question: `${activeQuestion.title}\n${activeQuestion.prompt}`,
+          prompt: promptText,
+          code: activeQuestion.type === "CODING" ? activeAnswer.code : "",
+        },
+        session.session_token,
+      );
       setMessages((prev) => [
         ...prev,
         {
@@ -600,17 +681,21 @@ export function StudentExamView({ session, rollNumber, onExit }: StudentExamView
   const saveTagClass =
     saveState === "error"
       ? "tag tag-danger"
-      : saveState === "saving" || saveState === "dirty"
+      : saveState === "offline" || !isOnline
         ? "tag tag-warning"
-        : "tag tag-success";
+        : saveState === "saving" || saveState === "dirty"
+          ? "tag tag-warning"
+          : "tag tag-success";
   const saveLabel =
-    saveState === "saving"
-      ? "Saving"
-      : saveState === "dirty"
-        ? "Unsaved"
-        : saveState === "error"
-          ? "Error"
-          : lastSavedAt;
+    !isOnline || saveState === "offline"
+      ? "Offline · queued"
+      : saveState === "saving"
+        ? "Saving"
+        : saveState === "dirty"
+          ? "Unsaved"
+          : saveState === "error"
+            ? "Retry save"
+            : lastSavedAt;
 
   const quotaReached = maxAiPrompts <= 0 || aiPromptsUsed >= maxAiPrompts;
   const quotaPct = maxAiPrompts > 0 ? Math.min(100, (aiPromptsUsed / maxAiPrompts) * 100) : 100;
@@ -653,8 +738,16 @@ export function StudentExamView({ session, rollNumber, onExit }: StudentExamView
             type="button"
             className={saveTagClass}
             style={{ cursor: "pointer", height: 26 }}
+            aria-live="polite"
+            aria-busy={saveState === "saving"}
             onClick={() => void persistAnswers()}
-            title="Save answers"
+            title={
+              saveState === "error"
+                ? "Last save failed. Click to retry."
+                : !isOnline || saveState === "offline"
+                  ? "Offline. Changes queued and will sync when reconnected."
+                  : "Save answers"
+            }
           >
             <Check size={11} />
             {saveLabel}
@@ -685,13 +778,29 @@ export function StudentExamView({ session, rollNumber, onExit }: StudentExamView
         {!leftCollapsed && (
           <>
             <aside className="pane-surface" style={{ width: leftWidth, flexShrink: 0 }}>
-              <div className="q-strip">
+              <div className="q-strip" role="tablist" aria-label="Questions">
                 {loadedQuestions.map((q, idx) => (
                   <button
                     key={q.id}
                     type="button"
+                    role="tab"
+                    aria-selected={idx === activeIndex}
+                    aria-label={`Question ${idx + 1}${isQuestionAttempted(q) ? ", attempted" : ""}`}
                     className={`q-pill${idx === activeIndex ? " active" : ""}${isQuestionAttempted(q) ? " attempted" : ""}`}
                     onClick={() => setActiveIndex(idx)}
+                    onKeyDown={(e) => {
+                      if (e.key === "ArrowRight") {
+                        e.preventDefault();
+                        const next = (idx + 1) % loadedQuestions.length;
+                        setActiveIndex(next);
+                        (e.currentTarget.parentElement?.children[next] as HTMLElement | undefined)?.focus();
+                      } else if (e.key === "ArrowLeft") {
+                        e.preventDefault();
+                        const prev = (idx - 1 + loadedQuestions.length) % loadedQuestions.length;
+                        setActiveIndex(prev);
+                        (e.currentTarget.parentElement?.children[prev] as HTMLElement | undefined)?.focus();
+                      }
+                    }}
                   >
                     {idx + 1}
                   </button>
@@ -822,6 +931,7 @@ export function StudentExamView({ session, rollNumber, onExit }: StudentExamView
                     <button
                       type="button"
                       className="btn btn-sm"
+                      aria-busy={runningTests}
                       onClick={() => void handleRunSampleTests()}
                       disabled={running || runningTests}
                     >
@@ -832,6 +942,7 @@ export function StudentExamView({ session, rollNumber, onExit }: StudentExamView
                   <button
                     type="button"
                     className="btn btn-success btn-sm"
+                    aria-busy={running}
                     onClick={() => void handleRunCode()}
                     disabled={running || runningTests}
                   >
@@ -871,30 +982,38 @@ export function StudentExamView({ session, rollNumber, onExit }: StudentExamView
 
               <div className="console-wrap" style={{ height: consoleHeight, flexShrink: 0 }}>
                 <div className="console-tabs">
-                  <div className="tab-strip">
-                    <button
-                      type="button"
-                      className={`tab-btn${consoleTab === "output" ? " active" : ""}`}
-                      onClick={() => setConsoleTab("output")}
-                    >
-                      Output
-                    </button>
-                    {publicTestsCount > 0 && (
+                  <div className="tab-strip" role="tablist" aria-label="Console">
+                    {(
+                      [
+                        { id: "output", label: "Output" },
+                        ...(publicTestsCount > 0 ? [{ id: "tests", label: "Test Cases" }] : []),
+                        { id: "stdin", label: "Input" },
+                      ] as { id: "output" | "tests" | "stdin"; label: string }[]
+                    ).map((t, idx, arr) => (
                       <button
+                        key={t.id}
                         type="button"
-                        className={`tab-btn${consoleTab === "tests" ? " active" : ""}`}
-                        onClick={() => setConsoleTab("tests")}
+                        role="tab"
+                        aria-selected={consoleTab === t.id}
+                        className={`tab-btn${consoleTab === t.id ? " active" : ""}`}
+                        onClick={() => setConsoleTab(t.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === "ArrowRight") {
+                            e.preventDefault();
+                            const next = (idx + 1) % arr.length;
+                            setConsoleTab(arr[next].id);
+                            (e.currentTarget.parentElement?.children[next] as HTMLElement | undefined)?.focus();
+                          } else if (e.key === "ArrowLeft") {
+                            e.preventDefault();
+                            const prev = (idx - 1 + arr.length) % arr.length;
+                            setConsoleTab(arr[prev].id);
+                            (e.currentTarget.parentElement?.children[prev] as HTMLElement | undefined)?.focus();
+                          }
+                        }}
                       >
-                        Test Cases
+                        {t.label}
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      className={`tab-btn${consoleTab === "stdin" ? " active" : ""}`}
-                      onClick={() => setConsoleTab("stdin")}
-                    >
-                      Input
-                    </button>
+                    ))}
                   </div>
                   <div className="toolbar-group">
                     {consoleTab === "output" && runResult && (
@@ -919,6 +1038,7 @@ export function StudentExamView({ session, rollNumber, onExit }: StudentExamView
                           className="btn-icon"
                           onClick={() => setRunResult(null)}
                           title="Clear output"
+                          aria-label="Clear output"
                         >
                           <Trash2 size={13} />
                         </button>
@@ -926,6 +1046,7 @@ export function StudentExamView({ session, rollNumber, onExit }: StudentExamView
                     )}
                     {consoleTab === "tests" && testResults && (
                       <span
+                        aria-live="polite"
                         className={testResults.passed === testResults.total ? "tag tag-success" : "tag tag-warning"}
                       >
                         {testResults.passed} / {testResults.total} Passed
@@ -934,17 +1055,20 @@ export function StudentExamView({ session, rollNumber, onExit }: StudentExamView
                   </div>
                 </div>
 
-                <div className="console-body">
+                <div className="console-body" aria-busy={running || runningTests}>
                   {consoleTab === "stdin" ? (
                     <textarea
                       className="stdin-area"
+                      aria-label="Standard input"
                       placeholder="Standard input (stdin)"
                       value={stdin}
                       onChange={(e) => setStdin(e.target.value)}
                     />
                   ) : consoleTab === "tests" ? (
                     runningTests ? (
-                      <pre className="console-pre muted">Running public test cases...</pre>
+                      <pre className="console-pre muted" role="status">
+                        Running public test cases...
+                      </pre>
                     ) : !testResults ? (
                       <pre className="console-pre muted">Run tests to verify your output.</pre>
                     ) : (
@@ -978,7 +1102,9 @@ export function StudentExamView({ session, rollNumber, onExit }: StudentExamView
                       ))
                     )
                   ) : running ? (
-                    <pre className="console-pre muted">Executing...</pre>
+                    <pre className="console-pre muted" role="status">
+                      Executing...
+                    </pre>
                   ) : !runResult ? (
                     <pre className="console-pre muted">
                       <Terminal size={12} style={{ verticalAlign: "-2px", marginRight: 6 }} />
@@ -1026,7 +1152,7 @@ export function StudentExamView({ session, rollNumber, onExit }: StudentExamView
                 <div className={`quota-bar-fill${quotaReached ? " full" : ""}`} style={{ width: `${quotaPct}%` }} />
               </div>
 
-              <div className="chat-scroll">
+              <div className="chat-scroll" aria-live="polite" aria-busy={askingAi}>
                 {visibleMessages.length === 0 ? (
                   <div className="chat-empty">
                     <p>Conceptual and syntax hints only for this question. All interactions are logged.</p>
@@ -1085,6 +1211,7 @@ export function StudentExamView({ session, rollNumber, onExit }: StudentExamView
                   <button
                     type="button"
                     className="btn btn-primary btn-sm"
+                    aria-busy={askingAi}
                     disabled={askingAi || quotaReached || !aiInput.trim()}
                     onClick={() => void sendAI(aiInput)}
                   >
@@ -1099,53 +1226,54 @@ export function StudentExamView({ session, rollNumber, onExit }: StudentExamView
       </div>
 
       {showSubmitModal && (
-        <div className="modal-backdrop" onClick={() => setShowSubmitModal(false)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-head">
-              <h3>Submit Assessment</h3>
-              <button type="button" className="btn-icon" onClick={() => setShowSubmitModal(false)}>
-                <X size={15} />
-              </button>
-            </div>
-            <div className="modal-body">
-              <p style={{ margin: 0, color: "var(--fg-muted)" }}>
-                Submitting locks this session permanently. You will not be able to edit answers or request more hints.
-              </p>
-              <div className="stat-grid" style={{ marginBottom: 0 }}>
-                <div className="stat-box">
-                  <span>Attempted</span>
-                  <strong>
-                    {attemptedCount} / {loadedQuestions.length}
-                  </strong>
-                </div>
-                <div className="stat-box">
-                  <span>AI Hints Used</span>
-                  <strong>
-                    {aiPromptsUsed} / {maxAiPrompts}
-                  </strong>
-                </div>
-              </div>
-              {submitError && (
-                <div className="alert alert-danger" style={{ marginTop: 12, marginBottom: 0 }}>
-                  {submitError}
-                </div>
-              )}
-            </div>
-            <div className="modal-foot">
-              <button type="button" className="btn" disabled={submitting} onClick={() => setShowSubmitModal(false)}>
+        <Modal
+          title="Submit Assessment"
+          onClose={() => !submitting && setShowSubmitModal(false)}
+          footer={
+            <>
+              <button
+                type="button"
+                className="btn"
+                disabled={submitting}
+                onClick={() => setShowSubmitModal(false)}
+              >
                 Cancel
               </button>
               <button
                 type="button"
                 className="btn btn-danger-solid"
+                aria-busy={submitting}
                 disabled={submitting}
                 onClick={() => void handleSubmitExam()}
               >
                 {submitting ? "Submitting..." : "Confirm Submit"}
               </button>
+            </>
+          }
+        >
+          <p style={{ margin: 0, color: "var(--fg-muted)" }}>
+            Submitting locks this session permanently. You will not be able to edit answers or request more hints.
+          </p>
+          <div className="stat-grid" style={{ marginBottom: 0 }}>
+            <div className="stat-box">
+              <span>Attempted</span>
+              <strong>
+                {attemptedCount} / {loadedQuestions.length}
+              </strong>
+            </div>
+            <div className="stat-box">
+              <span>AI Hints Used</span>
+              <strong>
+                {aiPromptsUsed} / {maxAiPrompts}
+              </strong>
             </div>
           </div>
-        </div>
+          {submitError && (
+            <div className="alert alert-danger" role="alert" style={{ marginTop: 12, marginBottom: 0 }}>
+              {submitError}
+            </div>
+          )}
+        </Modal>
       )}
     </div>
   );

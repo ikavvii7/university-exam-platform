@@ -10,7 +10,84 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 )
+
+func (a *App) aiClient() *http.Client {
+	if a.AIHTTPClient != nil {
+		return a.AIHTTPClient
+	}
+	return a.HTTPClient
+}
+
+func (a *App) doAIHTTP(ctx context.Context, buildReq func(context.Context) (*http.Request, error), provider string) ([]byte, int, string, error) {
+	var respBytes []byte
+	var statusCode = http.StatusBadGateway
+	var clientMsg = "AI engine offline"
+
+	run := func(callCtx context.Context) error {
+		const maxAttempts = 2
+		for attempt := 0; attempt < maxAttempts; attempt++ {
+			outReq, err := buildReq(callCtx)
+			if err != nil {
+				statusCode = http.StatusInternalServerError
+				clientMsg = "failed to create AI request"
+				return err
+			}
+			resp, err := a.aiClient().Do(outReq)
+			if err != nil {
+				if attempt+1 < maxAttempts && !errors.Is(err, context.Canceled) {
+					if sleepErr := sleepWithContext(callCtx, jitterDuration(250*time.Millisecond, attempt)); sleepErr != nil {
+						return sleepErr
+					}
+					continue
+				}
+				statusCode = http.StatusBadGateway
+				clientMsg = "AI engine offline"
+				return err
+			}
+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+			_ = resp.Body.Close()
+			if readErr != nil {
+				statusCode = http.StatusBadGateway
+				clientMsg = "failed to read AI response"
+				return readErr
+			}
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				respBytes = body
+				statusCode = http.StatusOK
+				clientMsg = ""
+				return nil
+			}
+			if isTransientStatus(resp.StatusCode) && attempt+1 < maxAttempts {
+				slog.Warn("ai transient non-2xx; retrying", "provider", provider, "status", resp.StatusCode, "attempt", attempt+1)
+				if sleepErr := sleepWithContext(callCtx, jitterDuration(300*time.Millisecond, attempt)); sleepErr != nil {
+					return sleepErr
+				}
+				continue
+			}
+			slog.Error("ai provider returned non-2xx", "provider", provider, "status", resp.StatusCode, "body", string(body))
+			statusCode = http.StatusBadGateway
+			clientMsg = "AI engine error"
+			return errors.New(provider + " non-2xx response")
+		}
+		return errors.New("ai request exhausted retries")
+	}
+
+	var err error
+	if a.AIBreaker != nil {
+		err = a.AIBreaker.Execute(ctx, run)
+		if errors.Is(err, errCircuitOpen) {
+			return nil, http.StatusServiceUnavailable, "AI assistant temporarily unavailable; please try again shortly.", err
+		}
+		if errors.Is(err, errBulkheadFull) {
+			return nil, http.StatusTooManyRequests, "AI assistant is busy; please retry in a moment.", err
+		}
+	} else {
+		err = run(ctx)
+	}
+	return respBytes, statusCode, clientMsg, err
+}
 
 func (a *App) callLLM(ctx context.Context, messages []map[string]string) (string, string, int, string, error) {
 	switch a.AIProvider {
@@ -69,27 +146,18 @@ func (a *App) callOpenRouter(ctx context.Context, messages []map[string]string) 
 		return "", "", http.StatusInternalServerError, "failed to encode AI request", err
 	}
 
-	outReq, err := http.NewRequestWithContext(ctx, http.MethodPost, a.OpenRouterURL, bytes.NewReader(reqBody))
+	respBytes, statusCode, clientMsg, err := a.doAIHTTP(ctx, func(callCtx context.Context) (*http.Request, error) {
+		outReq, reqErr := http.NewRequestWithContext(callCtx, http.MethodPost, a.OpenRouterURL, bytes.NewReader(reqBody))
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		outReq.Header.Set("Content-Type", "application/json")
+		outReq.Header.Set("Authorization", "Bearer "+a.OpenRouterAPIKey)
+		outReq.Header.Set("X-Title", "University Assessment Portal")
+		return outReq, nil
+	}, "openrouter")
 	if err != nil {
-		return "", "", http.StatusInternalServerError, "failed to create AI request", err
-	}
-	outReq.Header.Set("Content-Type", "application/json")
-	outReq.Header.Set("Authorization", "Bearer "+a.OpenRouterAPIKey)
-	outReq.Header.Set("X-Title", "University Assessment Portal")
-
-	resp, err := a.HTTPClient.Do(outReq)
-	if err != nil {
-		return "", "", http.StatusBadGateway, "AI engine offline", err
-	}
-	defer resp.Body.Close()
-
-	respBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", "", http.StatusBadGateway, "failed to read AI response", err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		slog.Error("openrouter returned non-2xx", "status", resp.StatusCode, "body", string(respBytes))
-		return "", "", http.StatusBadGateway, "AI engine error", errors.New("openrouter non-2xx response")
+		return "", "", statusCode, clientMsg, err
 	}
 
 	var orResp struct {
@@ -124,25 +192,16 @@ func (a *App) callOllama(ctx context.Context, messages []map[string]string) (str
 		return "", "", http.StatusInternalServerError, "failed to encode AI request", err
 	}
 
-	outReq, err := http.NewRequestWithContext(ctx, http.MethodPost, a.OllamaURL, bytes.NewReader(reqBody))
+	respBytes, statusCode, clientMsg, err := a.doAIHTTP(ctx, func(callCtx context.Context) (*http.Request, error) {
+		outReq, reqErr := http.NewRequestWithContext(callCtx, http.MethodPost, a.OllamaURL, bytes.NewReader(reqBody))
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		outReq.Header.Set("Content-Type", "application/json")
+		return outReq, nil
+	}, "ollama")
 	if err != nil {
-		return "", "", http.StatusInternalServerError, "failed to create AI request", err
-	}
-	outReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := a.HTTPClient.Do(outReq)
-	if err != nil {
-		return "", "", http.StatusBadGateway, "AI engine offline", err
-	}
-	defer resp.Body.Close()
-
-	respBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", "", http.StatusBadGateway, "failed to read AI response", err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		slog.Error("ollama returned non-2xx", "status", resp.StatusCode, "body", string(respBytes))
-		return "", "", http.StatusBadGateway, "AI engine error", errors.New("ollama non-2xx response")
+		return "", "", statusCode, clientMsg, err
 	}
 
 	var ollamaResp struct {
