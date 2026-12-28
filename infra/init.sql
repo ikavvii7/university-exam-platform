@@ -10,6 +10,8 @@ create table if not exists exams (
     duration_minutes int not null default 60 check (duration_minutes > 0),
     max_ai_prompts int not null default 5 check (max_ai_prompts >= 0),
     allowed_language_ids int[] not null default array[50, 54, 62, 63, 71],
+    shuffle_questions boolean not null default true,
+    shuffle_options boolean not null default true,
     starts_at timestamptz,
     ends_at timestamptz,
     created_at timestamptz not null default now(),

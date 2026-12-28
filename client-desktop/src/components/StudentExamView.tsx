@@ -16,7 +16,7 @@ import {
   Terminal,
   Trash2,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   askAIHint,
   runPublicTests,
@@ -41,6 +41,7 @@ import {
 import { MarkdownText } from "./MarkdownText";
 import { Modal } from "./Modal";
 import { SplitHandle } from "./SplitHandles";
+import type { ResolvedTheme } from "../theme";
 
 const FALLBACK_QUESTION: Question = {
   id: "default-q1",
@@ -116,6 +117,9 @@ function normalizeAnswers(raw: unknown, questions: Question[], allowedIds: numbe
 interface StudentExamViewProps {
   session: LoginResponse;
   rollNumber: string;
+  resolvedTheme: ResolvedTheme;
+  fontScale: number;
+  a11yControl: ReactNode;
   onExit: () => void;
 }
 
@@ -123,7 +127,14 @@ const DEFAULT_LEFT_WIDTH = 340;
 const DEFAULT_RIGHT_WIDTH = 330;
 const DEFAULT_CONSOLE_HEIGHT = 215;
 
-export function StudentExamView({ session, rollNumber, onExit }: StudentExamViewProps) {
+export function StudentExamView({
+  session,
+  rollNumber,
+  resolvedTheme,
+  fontScale,
+  a11yControl,
+  onExit,
+}: StudentExamViewProps) {
   const loadedQuestions = useMemo(
     () => (session.questions?.length ? session.questions : [FALLBACK_QUESTION]),
     [session.questions],
@@ -752,6 +763,7 @@ export function StudentExamView({ session, rollNumber, onExit }: StudentExamView
             <Check size={11} />
             {saveLabel}
           </button>
+          {a11yControl}
           <button
             type="button"
             className={`btn-icon${!rightCollapsed ? " active" : ""}`}
@@ -956,14 +968,14 @@ export function StudentExamView({ session, rollNumber, onExit }: StudentExamView
                 <Editor
                   height="100%"
                   language={activeLang.monaco}
-                  theme="vs-dark"
+                  theme={resolvedTheme === "light" ? "vs" : "vs-dark"}
                   value={activeAnswer.code}
                   onChange={(v) => updateCode(v ?? "")}
                   onMount={handleEditorMount}
                   options={{
                     fontFamily: '"JetBrains Mono", "Cascadia Code", Consolas, monospace',
-                    fontSize: 13,
-                    lineHeight: 20,
+                    fontSize: Math.round(13 * fontScale),
+                    lineHeight: Math.round(20 * fontScale),
                     minimap: { enabled: false },
                     scrollBeyondLastLine: false,
                     automaticLayout: true,

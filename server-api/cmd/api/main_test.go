@@ -291,3 +291,20 @@ func TestJitterDurationBounds(t *testing.T) {
 		t.Fatalf("capped backoff jitter out of bounds: %v", dHigh)
 	}
 }
+
+func TestDeterministicShuffle(t *testing.T) {
+	a := []int{1, 2, 3, 4, 5, 6, 7, 8}
+	b := []int{1, 2, 3, 4, 5, 6, 7, 8}
+	c := []int{1, 2, 3, 4, 5, 6, 7, 8}
+
+	deterministicShuffle(a, "session-alice:exam-1")
+	deterministicShuffle(b, "session-alice:exam-1")
+	deterministicShuffle(c, "session-bob:exam-1")
+
+	if !reflect.DeepEqual(a, b) {
+		t.Fatalf("expected identical order for same seed: %v vs %v", a, b)
+	}
+	if reflect.DeepEqual(a, c) {
+		t.Fatalf("expected different order for different student seeds: %v", a)
+	}
+}

@@ -1,0 +1,38 @@
+# Nginx site config for University Assessment Platform (Lab Exam Server)
+# Copy to /etc/nginx/sites-available/exam-platform and symlink into sites-enabled.
+
+server {
+    listen 80;
+    server_name exams.lab.local 192.168.10.5;
+
+    client_max_body_size 2m;
+
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "no-referrer" always;
+
+    # Backend API & health probes
+    location /api/ {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 95s;
+    }
+
+    location /health {
+        proxy_pass http://127.0.0.1:8080;
+    }
+
+    # Static Faculty Web Console
+    location / {
+        # Optional: restrict faculty console to instructor VLAN/subnet:
+        # allow 192.168.20.0/24;
+        # deny all;
+        root /opt/university-exam-platform/faculty-web/dist;
+        index index.html;
+        try_files $uri $uri/ /index.html;
+    }
+}

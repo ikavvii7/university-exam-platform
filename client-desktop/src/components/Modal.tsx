@@ -15,19 +15,28 @@ const FOCUSABLE_SELECTOR =
 export function Modal({ title, onClose, wide = false, children, footer }: ModalProps) {
   const titleId = useId();
   const cardRef = useRef<HTMLDivElement | null>(null);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
+  // Run focus setup, trap, Escape listener, and focus restore strictly on mount/unmount
+  // so inline onClose callbacks from parent re-renders never steal focus while typing.
   useEffect(() => {
     previousFocusRef.current = document.activeElement as HTMLElement | null;
     const card = cardRef.current;
-    const firstFocusable = card?.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
-    firstFocusable?.focus();
+    const body = bodyRef.current;
+    const initialTarget =
+      body?.querySelector<HTMLElement>('input:not([disabled]), textarea:not([disabled]), select:not([disabled])') ||
+      body?.querySelector<HTMLElement>(FOCUSABLE_SELECTOR) ||
+      card?.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+    initialTarget?.focus();
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (e.key !== "Tab" || !card) return;
@@ -52,7 +61,7 @@ export function Modal({ title, onClose, wide = false, children, footer }: ModalP
       document.removeEventListener("keydown", onKeyDown, true);
       previousFocusRef.current?.focus();
     };
-  }, [onClose]);
+  }, []);
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -70,7 +79,9 @@ export function Modal({ title, onClose, wide = false, children, footer }: ModalP
             <X size={15} />
           </button>
         </div>
-        <div className="modal-body">{children}</div>
+        <div ref={bodyRef} className="modal-body">
+          {children}
+        </div>
         {footer && <div className="modal-foot">{footer}</div>}
       </div>
     </div>

@@ -31,6 +31,8 @@ func ensureSchema(ctx context.Context, db *pgxpool.Pool) error {
 		alter table exams add column if not exists description text not null default '';
 		alter table exams add column if not exists status varchar(20) not null default 'PUBLISHED';
 		alter table exams add column if not exists allowed_language_ids int[] not null default array[50, 54, 62, 63, 71];
+		alter table exams add column if not exists shuffle_questions boolean not null default true;
+		alter table exams add column if not exists shuffle_options boolean not null default true;
 		alter table exams add column if not exists starts_at timestamptz;
 		alter table exams add column if not exists ends_at timestamptz;
 		alter table exams add column if not exists updated_at timestamptz not null default now();

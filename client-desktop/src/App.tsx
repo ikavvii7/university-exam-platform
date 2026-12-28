@@ -2,8 +2,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { AlertCircle, ArrowLeft, ArrowRight, Clock, ShieldCheck } from "lucide-react";
 import React, { useEffect, useRef, useState } from "react";
 import { previewExam, studentLogin } from "./api";
+import { A11yMenu } from "./components/A11yMenu";
 import { MarkdownText } from "./components/MarkdownText";
 import { StudentExamView } from "./components/StudentExamView";
+import { usePreferences } from "./theme";
 import { formatCountdown, LANGUAGES, type ExamPreviewResponse, type LoginResponse } from "./types";
 
 function formatWindow(iso: string | null): string {
@@ -14,6 +16,31 @@ function formatWindow(iso: string | null): string {
 }
 
 export default function App() {
+  const {
+    prefs,
+    resolvedTheme,
+    setTheme,
+    stepFontScale,
+    resetFontScale,
+    toggleHighContrast,
+    toggleReducedMotion,
+    toggleRelaxedReading,
+    resetAll,
+  } = usePreferences();
+
+  const a11yControl = (
+    <A11yMenu
+      prefs={prefs}
+      onSetTheme={setTheme}
+      onStepFont={stepFontScale}
+      onResetFont={resetFontScale}
+      onToggleContrast={toggleHighContrast}
+      onToggleMotion={toggleReducedMotion}
+      onToggleReading={toggleRelaxedReading}
+      onResetAll={resetAll}
+    />
+  );
+
   const [windowsUser, setWindowsUser] = useState("");
   const [examCode, setExamCode] = useState(() => {
     try {
@@ -62,6 +89,9 @@ export default function App() {
       <StudentExamView
         session={session}
         rollNumber={rollNumber.trim()}
+        resolvedTheme={resolvedTheme}
+        fontScale={prefs.fontScale}
+        a11yControl={a11yControl}
         onExit={() => {
           setSession(null);
           setPreview(null);
@@ -166,6 +196,7 @@ export default function App() {
 
     return (
       <div className="center-screen">
+        <div style={{ position: "fixed", top: 12, right: 12, zIndex: 20 }}>{a11yControl}</div>
         <div className="lobby-card">
           <div className="lobby-header">
             <div style={{ minWidth: 0 }}>
@@ -298,6 +329,7 @@ export default function App() {
   // ---------- Sign In Screen ----------
   return (
     <div className="center-screen">
+      <div style={{ position: "fixed", top: 12, right: 12, zIndex: 20 }}>{a11yControl}</div>
       <form className="auth-card" onSubmit={handlePreview} noValidate>
         <div className="brand-label">University Assessment Portal</div>
         <h1>Candidate Sign In</h1>

@@ -8,6 +8,7 @@ import {
   FileCode2,
   FileText,
   Heading2,
+  LayoutDashboard,
   List,
   ListChecks,
   LogOut,
@@ -45,12 +46,14 @@ import {
   facultyUpdateQuestion,
   type QuestionPayload,
 } from "./api";
+import { A11yMenu } from "./components/A11yMenu";
 import { CommandPalette, type CommandItem } from "./components/CommandPalette";
 import { MarkdownText } from "./components/MarkdownText";
 import { Modal } from "./components/Modal";
 import { QuestionListSkeleton, SidebarSkeleton, TableSkeleton } from "./components/Skeletons";
 import { SplitHandle } from "./components/SplitHandle";
 import { ToastStack, type ToastItem } from "./components/Toast";
+import { usePreferences } from "./theme";
 import {
   formatDateTime,
   LANGUAGES,
@@ -186,7 +189,35 @@ function readLayoutPrefs() {
 }
 
 export default function App() {
+  const {
+    prefs,
+    setTheme,
+    cycleTheme,
+    stepFontScale,
+    resetFontScale,
+    toggleHighContrast,
+    toggleReducedMotion,
+    toggleRelaxedReading,
+    resetAll,
+  } = usePreferences();
+
+  const a11yControl = (
+    <A11yMenu
+      prefs={prefs}
+      onSetTheme={setTheme}
+      onStepFont={stepFontScale}
+      onResetFont={resetFontScale}
+      onToggleContrast={toggleHighContrast}
+      onToggleMotion={toggleReducedMotion}
+      onToggleReading={toggleRelaxedReading}
+      onResetAll={resetAll}
+    />
+  );
+
   const [initialURL] = useState(readInitialURLState);
+  const [view, setView] = useState<"dashboard" | "exam">(() => (initialURL.exam ? "exam" : "dashboard"));
+  const [dashSearch, setDashSearch] = useState("");
+  const [dashStatusFilter, setDashStatusFilter] = useState<"ALL" | ExamStatus>("ALL");
   const [initialPrefs] = useState(readLayoutPrefs);
 
   const [keyInput, setKeyInput] = useState("");
@@ -272,6 +303,8 @@ export default function App() {
     duration_minutes: 60,
     max_ai_prompts: 5,
     allowed_language_ids: LANGUAGES.map((l) => l.id),
+    shuffle_questions: true,
+    shuffle_options: true,
     starts_at: "",
     ends_at: "",
   });
@@ -285,6 +318,8 @@ export default function App() {
     duration_minutes: 60,
     max_ai_prompts: 5,
     allowed_language_ids: LANGUAGES.map((l) => l.id),
+    shuffle_questions: true,
+    shuffle_options: true,
     starts_at: "",
     ends_at: "",
   });
@@ -296,6 +331,7 @@ export default function App() {
     type: "MIXED" as "CODING" | "MCQ" | "MIXED",
     difficulty: "MEDIUM" as "EASY" | "MEDIUM" | "HARD",
     count: 2,
+    test_cases_count: 3,
     default_language_id: 71,
   });
   const [generating, setGenerating] = useState(false);
@@ -465,6 +501,8 @@ export default function App() {
         allowed_language_ids: exam.allowed_language_ids?.length
           ? exam.allowed_language_ids
           : LANGUAGES.map((l) => l.id),
+        shuffle_questions: exam.shuffle_questions ?? true,
+        shuffle_options: exam.shuffle_options ?? true,
         starts_at: toLocalDatetimeInput(exam.starts_at),
         ends_at: toLocalDatetimeInput(exam.ends_at),
       });
@@ -691,11 +729,14 @@ export default function App() {
         duration_minutes: 60,
         max_ai_prompts: 5,
         allowed_language_ids: LANGUAGES.map((l) => l.id),
+        shuffle_questions: true,
+        shuffle_options: true,
         starts_at: "",
         ends_at: "",
       });
       await refreshExams(true);
       setSelectedExamId(created.id);
+      setView("exam");
       setTab("questions");
       flash("success", `Created "${created.title}" (${created.code}).`);
     } catch (err: any) {
@@ -978,7 +1019,15 @@ export default function App() {
     setGenDrafts([]);
     setGenModel("");
     try {
-      const res = await facultyGenerateQuestions(genForm);
+      const res = await facultyGenerateQuestions({
+        exam_id: selectedExamId || undefined,
+        topic: genForm.topic,
+        type: genForm.type,
+        difficulty: genForm.difficulty,
+        count: Math.max(1, Math.min(20, genForm.count || 1)),
+        test_cases_count: genForm.type === "MCQ" ? undefined : Math.max(1, Math.min(10, genForm.test_cases_count || 3)),
+        default_language_id: genForm.default_language_id,
+      });
       setGenModel(res.model);
       setGenDrafts(res.questions.map((q) => ({ ...q, selected: true })));
     } catch (err: any) {
@@ -1065,6 +1114,7 @@ export default function App() {
   if (!authed) {
     return (
       <div className="center-screen">
+        <div style={{ position: "fixed", top: 12, right: 12, zIndex: 20 }}>{a11yControl}</div>
         <form className="auth-card" onSubmit={handleSignIn} noValidate>
           <div className="auth-brand">University Assessment Platform</div>
           <h1>Faculty Console</h1>
@@ -1113,20 +1163,43 @@ export default function App() {
     <div className="app-shell">
       <header className="topbar">
         <div className="topbar-section">
+          {view === "exam" && (
+            <>
+              <button
+                type="button"
+                className={`btn-icon${!sidebarCollapsed ? " active" : ""}`}
+                onClick={() => setSidebarCollapsed((v) => !v)}
+                title={sidebarCollapsed ? "Show assessments sidebar" : "Hide assessments sidebar"}
+                aria-label={sidebarCollapsed ? "Show assessments sidebar" : "Hide assessments sidebar"}
+              >
+                {sidebarCollapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
+              </button>
+              <span className="divider-v" />
+            </>
+          )}
           <button
             type="button"
-            className={`btn-icon${!sidebarCollapsed ? " active" : ""}`}
-            onClick={() => setSidebarCollapsed((v) => !v)}
-            title={sidebarCollapsed ? "Show assessments sidebar" : "Hide assessments sidebar"}
-            aria-label={sidebarCollapsed ? "Show assessments sidebar" : "Hide assessments sidebar"}
+            className={`btn btn-ghost btn-sm${view === "dashboard" ? " active" : ""}`}
+            style={{
+              height: 28,
+              padding: "0 8px",
+              color: view === "dashboard" ? "var(--fg-default)" : "var(--fg-muted)",
+              fontWeight: 600,
+            }}
+            onClick={() =>
+              guardUnsaved(qDirty || settingsDirty, "Discard unsaved changes before returning to Dashboard?", () =>
+                setView("dashboard"),
+              )
+            }
           >
-            {sidebarCollapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
+            <LayoutDashboard size={14} /> Dashboard
           </button>
-          <span className="divider-v" />
-          <span className="topbar-title">Faculty Console</span>
-          {selectedExam && (
+          {view === "exam" && selectedExam && (
             <>
-              <span className="divider-v" />
+              <span style={{ color: "var(--fg-subtle)" }}>/</span>
+              <span className="topbar-title" style={{ maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis" }}>
+                {selectedExam.title}
+              </span>
               <span className="tag mono">{selectedExam.code || "NO-CODE"}</span>
               <button
                 type="button"
@@ -1176,6 +1249,7 @@ export default function App() {
           >
             <RefreshCw size={14} />
           </button>
+          {a11yControl}
           <button
             type="button"
             className="btn-icon"
@@ -1188,6 +1262,239 @@ export default function App() {
         </div>
       </header>
 
+      {view === "dashboard" ? (
+        <main className="dashboard-scroll">
+          <div className="dashboard-inner">
+            <div className="dashboard-hero">
+              <div>
+                <div className="auth-brand" style={{ marginBottom: 4 }}>Faculty Portal</div>
+                <h1>Assessments Dashboard</h1>
+                <p>Overview of live examinations, candidate activity, and question banks.</p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary btn-lg"
+                onClick={() => setShowNewExamModal(true)}
+              >
+                <Plus size={15} /> New Assessment
+              </button>
+            </div>
+
+            {(() => {
+              const totalActive = exams.reduce((s, e) => s + e.active_count, 0);
+              const totalSubmitted = exams.reduce((s, e) => s + e.submitted_count, 0);
+              const totalHints = exams.reduce((s, e) => s + e.total_ai_prompts, 0);
+              const publishedCount = exams.filter((e) => e.status === "PUBLISHED").length;
+              const scoredExams = exams.filter((e) => e.avg_score !== null && e.total_points > 0);
+              const avgPct = scoredExams.length
+                ? scoredExams.reduce((s, e) => s + ((e.avg_score || 0) / e.total_points) * 100, 0) / scoredExams.length
+                : null;
+              return (
+                <div className="dash-kpi-grid">
+                  <div className="dash-kpi-card">
+                    <span>Total Assessments</span>
+                    <strong>{exams.length}</strong>
+                  </div>
+                  <div className="dash-kpi-card">
+                    <span>Published</span>
+                    <strong style={{ color: publishedCount > 0 ? "var(--success-fg)" : undefined }}>
+                      {publishedCount}
+                    </strong>
+                  </div>
+                  <div className="dash-kpi-card">
+                    <span>Active Candidates</span>
+                    <strong style={{ color: totalActive > 0 ? "var(--accent-fg)" : undefined }}>
+                      {totalActive}
+                    </strong>
+                  </div>
+                  <div className="dash-kpi-card">
+                    <span>Submitted</span>
+                    <strong>{totalSubmitted}</strong>
+                  </div>
+                  <div className="dash-kpi-card">
+                    <span>Average Score</span>
+                    <strong>{avgPct !== null ? `${avgPct.toFixed(0)}%` : "—"}</strong>
+                  </div>
+                  <div className="dash-kpi-card">
+                    <span>AI Hints Logged</span>
+                    <strong>{totalHints}</strong>
+                  </div>
+                </div>
+              );
+            })()}
+
+            <div className="dash-filter-bar">
+              <div className="toolbar-group">
+                {(["ALL", "PUBLISHED", "DRAFT", "CLOSED"] as const).map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    className={`btn btn-sm${dashStatusFilter === st ? " btn-primary" : ""}`}
+                    onClick={() => setDashStatusFilter(st)}
+                  >
+                    {st === "ALL" ? `All (${exams.length})` : st}
+                  </button>
+                ))}
+              </div>
+              <input
+                className="input"
+                style={{ width: 260, height: 30, padding: "0 10px" }}
+                placeholder="Search title or exam code..."
+                value={dashSearch}
+                onChange={(e) => setDashSearch(e.target.value)}
+              />
+            </div>
+
+            {loadingExams && exams.length === 0 ? (
+              <TableSkeleton rows={5} cols={7} />
+            ) : examsError && exams.length === 0 ? (
+              <div className="panel-card empty-state">
+                <p style={{ color: "var(--danger-fg)" }}>{examsError}</p>
+                <button type="button" className="btn btn-sm" onClick={() => void refreshExams(true)}>
+                  <RefreshCw size={12} /> Retry
+                </button>
+              </div>
+            ) : (
+              (() => {
+                const q = dashSearch.trim().toLowerCase();
+                const filtered = exams.filter((ex) => {
+                  if (dashStatusFilter !== "ALL" && ex.status !== dashStatusFilter) return false;
+                  if (q && !ex.title.toLowerCase().includes(q) && !(ex.code || "").toLowerCase().includes(q)) {
+                    return false;
+                  }
+                  return true;
+                });
+                if (exams.length === 0) {
+                  return (
+                    <div className="panel-card empty-state">
+                      <p>Create your first assessment to start authoring coding and MCQ questions.</p>
+                      <button type="button" className="btn btn-primary" onClick={() => setShowNewExamModal(true)}>
+                        <Plus size={14} /> Create First Assessment
+                      </button>
+                    </div>
+                  );
+                }
+                if (filtered.length === 0) {
+                  return (
+                    <div className="panel-card empty-state">
+                      <p>No assessments match your current filter.</p>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => {
+                          setDashSearch("");
+                          setDashStatusFilter("ALL");
+                        }}
+                      >
+                        Clear filters
+                      </button>
+                    </div>
+                  );
+                }
+                return (
+                  <div className="table-wrap">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Assessment</th>
+                          <th>Code</th>
+                          <th>Status</th>
+                          <th>Type</th>
+                          <th>Content</th>
+                          <th>Activity</th>
+                          <th>Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {filtered.map((ex) => (
+                          <tr key={ex.id}>
+                            <td>
+                              <strong style={{ display: "block", fontSize: 13 }}>{ex.title}</strong>
+                              <span style={{ fontSize: 11, color: "var(--fg-muted)" }}>
+                                {ex.duration_minutes} min · {ex.max_ai_prompts} hints max
+                                {ex.shuffle_questions !== false ? " · Shuffled" : ""}
+                              </span>
+                            </td>
+                            <td>
+                              <div className="toolbar-group">
+                                <span className="tag mono">{ex.code || ex.id.slice(0, 6)}</span>
+                                <button
+                                  type="button"
+                                  className="btn-icon"
+                                  style={{ width: 24, height: 24 }}
+                                  aria-label={`Copy code ${ex.code}`}
+                                  title="Copy code"
+                                  onClick={() => handleCopyCode(ex.code || ex.id)}
+                                >
+                                  <Copy size={12} />
+                                </button>
+                              </div>
+                            </td>
+                            <td>
+                              <span className={statusTagClass(ex.status)}>{ex.status}</span>
+                            </td>
+                            <td>
+                              <span className={ex.is_graded ? "tag tag-danger" : "tag tag-accent"}>
+                                {ex.is_graded ? "Graded" : "Practice"}
+                              </span>
+                            </td>
+                            <td className="tabular">
+                              {ex.question_count} Q · {ex.total_points} pts
+                            </td>
+                            <td className="tabular">
+                              <span style={{ color: ex.active_count > 0 ? "var(--success-fg)" : "var(--fg-muted)" }}>
+                                {ex.active_count} live
+                              </span>{" "}
+                              · {ex.submitted_count} submitted
+                            </td>
+                            <td>
+                              <div className="toolbar-group">
+                                <button
+                                  type="button"
+                                  className="btn btn-primary btn-sm"
+                                  onClick={() => {
+                                    setSelectedExamId(ex.id);
+                                    setTab("questions");
+                                    setView("exam");
+                                  }}
+                                >
+                                  Open
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  onClick={() => {
+                                    setSelectedExamId(ex.id);
+                                    setTab("submissions");
+                                    setView("exam");
+                                  }}
+                                >
+                                  Results
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  onClick={() => {
+                                    setSelectedExamId(ex.id);
+                                    setTab("audit");
+                                    setView("exam");
+                                  }}
+                                >
+                                  Audit
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                );
+              })()
+            )}
+          </div>
+        </main>
+      ) : (
       <div className="faculty-layout">
         {!sidebarCollapsed && (
           <>
@@ -2211,6 +2518,27 @@ export default function App() {
                     </div>
 
                     <div className="field">
+                      <div className="toolbar-group" style={{ gap: 18 }}>
+                        <label className="checkbox-row">
+                          <input
+                            type="checkbox"
+                            checked={editExam.shuffle_questions}
+                            onChange={(e) => patchEditExam({ shuffle_questions: e.target.checked })}
+                          />
+                          Shuffle question order per candidate
+                        </label>
+                        <label className="checkbox-row">
+                          <input
+                            type="checkbox"
+                            checked={editExam.shuffle_options}
+                            onChange={(e) => patchEditExam({ shuffle_options: e.target.checked })}
+                          />
+                          Shuffle MCQ options per candidate
+                        </label>
+                      </div>
+                    </div>
+
+                    <div className="field">
                       <label className="checkbox-row">
                         <input
                           type="checkbox"
@@ -2243,6 +2571,7 @@ export default function App() {
           )}
         </main>
       </div>
+      )}
 
       {/* Modal: New Assessment */}
       {showNewExamModal && (
@@ -2402,6 +2731,24 @@ export default function App() {
                 ))}
               </div>
             </div>
+            <div className="toolbar-group" style={{ gap: 16, marginBottom: 10 }}>
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={newExam.shuffle_questions}
+                  onChange={(e) => setNewExam({ ...newExam, shuffle_questions: e.target.checked })}
+                />
+                Shuffle questions
+              </label>
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={newExam.shuffle_options}
+                  onChange={(e) => setNewExam({ ...newExam, shuffle_options: e.target.checked })}
+                />
+                Shuffle MCQ options
+              </label>
+            </div>
             <label className="checkbox-row">
               <input
                 type="checkbox"
@@ -2486,31 +2833,55 @@ export default function App() {
                 </select>
               </div>
               <div className="field">
-                <label htmlFor="gen-count">Count (1–5)</label>
+                <label htmlFor="gen-count">Count (1–20)</label>
                 <input
                   id="gen-count"
                   type="number"
                   min={1}
-                  max={5}
+                  max={20}
                   className="input tabular"
                   value={genForm.count}
                   onChange={(e) => setGenForm({ ...genForm, count: Number(e.target.value) })}
                 />
               </div>
             </div>
+            {genForm.type !== "MCQ" && (
+              <div className="form-grid-2" style={{ marginBottom: 12 }}>
+                <div className="field" style={{ marginBottom: 0 }}>
+                  <label htmlFor="gen-lang">Default Language</label>
+                  <select
+                    id="gen-lang"
+                    className="select"
+                    value={genForm.default_language_id}
+                    onChange={(e) => setGenForm({ ...genForm, default_language_id: Number(e.target.value) })}
+                  >
+                    {LANGUAGES.map((l) => (
+                      <option key={l.id} value={l.id}>
+                        {l.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field" style={{ marginBottom: 0 }}>
+                  <label htmlFor="gen-tests-count">Test Cases per Coding Q (1–10)</label>
+                  <input
+                    id="gen-tests-count"
+                    type="number"
+                    min={1}
+                    max={10}
+                    className="input tabular"
+                    value={genForm.test_cases_count}
+                    onChange={(e) => setGenForm({ ...genForm, test_cases_count: Number(e.target.value) })}
+                  />
+                </div>
+              </div>
+            )}
             <div className="toolbar-group" style={{ justifyContent: "space-between" }}>
-              <select
-                className="select-sm"
-                aria-label="Default programming language"
-                value={genForm.default_language_id}
-                onChange={(e) => setGenForm({ ...genForm, default_language_id: Number(e.target.value) })}
-              >
-                {LANGUAGES.map((l) => (
-                  <option key={l.id} value={l.id}>
-                    {l.label}
-                  </option>
-                ))}
-              </select>
+              <span style={{ fontSize: 11.5, color: "var(--fg-muted)" }}>
+                {questions.length > 0
+                  ? `Aware of ${questions.length} existing question(s) to avoid duplicates.`
+                  : "Generates fresh questions with neutral titles and headings."}
+              </span>
               <button type="submit" className="btn btn-primary" aria-busy={generating} disabled={generating}>
                 <Sparkles size={13} />
                 {generating ? "Generating..." : "Generate Drafts"}
@@ -2813,6 +3184,34 @@ export default function App() {
               group: "View",
               icon: <Radio size={13} />,
               run: () => setLiveEnabled((v) => !v),
+            },
+            {
+              id: "cycle-theme",
+              label: `Switch Theme (Current: ${prefs.theme})`,
+              group: "View",
+              run: cycleTheme,
+            },
+            {
+              id: "font-inc",
+              label: `Increase Text Size (${Math.round(prefs.fontScale * 100)}%)`,
+              group: "Accessibility",
+              run: () => stepFontScale(0.1),
+            },
+            {
+              id: "font-dec",
+              label: "Decrease Text Size",
+              group: "Accessibility",
+              run: () => stepFontScale(-0.1),
+            },
+            {
+              id: "go-dashboard",
+              label: "Go to Assessments Dashboard",
+              group: "View",
+              icon: <LayoutDashboard size={13} />,
+              run: () =>
+                guardUnsaved(qDirty || settingsDirty, "Discard unsaved changes before returning to Dashboard?", () =>
+                  setView("dashboard"),
+                ),
             },
           ];
           if (selectedExam) {

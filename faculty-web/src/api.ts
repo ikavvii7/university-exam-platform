@@ -135,6 +135,8 @@ export interface ExamPayload {
   duration_minutes: number;
   max_ai_prompts: number;
   allowed_language_ids: number[];
+  shuffle_questions: boolean;
+  shuffle_options: boolean;
   starts_at: string | null;
   ends_at: string | null;
 }
@@ -206,16 +208,18 @@ export async function facultyDeleteQuestion(questionId: string): Promise<void> {
 }
 
 export async function facultyGenerateQuestions(payload: {
+  exam_id?: string;
   topic: string;
   type: "CODING" | "MCQ" | "MIXED";
   difficulty: "EASY" | "MEDIUM" | "HARD";
   count: number;
+  test_cases_count?: number;
   default_language_id: number;
 }): Promise<{ model: string; questions: GeneratedQuestionDraft[] }> {
   const res = await facultyFetch("/faculty/ai/generate-questions", {
     method: "POST",
     body: JSON.stringify(payload),
-    timeoutMs: 60000,
+    timeoutMs: 90000,
   });
   if (!res.ok) throw new Error(await parseError(res));
   return res.json();

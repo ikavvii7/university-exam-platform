@@ -25,6 +25,8 @@ type ExamDTO struct {
 	DurationMinutes    int        `json:"duration_minutes"`
 	MaxAIPrompts       int        `json:"max_ai_prompts"`
 	AllowedLanguageIDs []int      `json:"allowed_language_ids"`
+	ShuffleQuestions   bool       `json:"shuffle_questions"`
+	ShuffleOptions     bool       `json:"shuffle_options"`
 	StartsAt           *time.Time `json:"starts_at"`
 	EndsAt             *time.Time `json:"ends_at"`
 	QuestionCount      int        `json:"question_count"`
@@ -47,6 +49,8 @@ type ExamWriteReq struct {
 	DurationMinutes    int        `json:"duration_minutes"`
 	MaxAIPrompts       int        `json:"max_ai_prompts"`
 	AllowedLanguageIDs []int      `json:"allowed_language_ids"`
+	ShuffleQuestions   *bool      `json:"shuffle_questions"`
+	ShuffleOptions     *bool      `json:"shuffle_options"`
 	StartsAt           *time.Time `json:"starts_at"`
 	EndsAt             *time.Time `json:"ends_at"`
 }
@@ -247,7 +251,7 @@ func (a *App) handleFacultyListExams(w http.ResponseWriter, r *http.Request) {
 		)
 		select
 			e.id, coalesce(e.code, ''), e.title, e.description, e.is_graded, e.status,
-			e.duration_minutes, e.max_ai_prompts, e.allowed_language_ids, e.starts_at, e.ends_at,
+			e.duration_minutes, e.max_ai_prompts, e.allowed_language_ids, e.shuffle_questions, e.shuffle_options, e.starts_at, e.ends_at,
 			coalesce(qa.question_count, 0),
 			coalesce(sa.session_count, 0),
 			coalesce(sa.active_count, 0),
@@ -274,7 +278,7 @@ func (a *App) handleFacultyListExams(w http.ResponseWriter, r *http.Request) {
 		var e ExamDTO
 		if err := rows.Scan(
 			&e.ID, &e.Code, &e.Title, &e.Description, &e.IsGraded, &e.Status,
-			&e.DurationMinutes, &e.MaxAIPrompts, &e.AllowedLanguageIDs, &e.StartsAt, &e.EndsAt,
+			&e.DurationMinutes, &e.MaxAIPrompts, &e.AllowedLanguageIDs, &e.ShuffleQuestions, &e.ShuffleOptions, &e.StartsAt, &e.EndsAt,
 			&e.QuestionCount, &e.SessionCount, &e.ActiveCount, &e.SubmittedCount,
 			&e.TotalAIPrompts, &e.AvgScore, &e.TotalPoints, &e.CreatedAt, &e.UpdatedAt,
 		); err != nil {
@@ -359,13 +363,22 @@ func (a *App) handleFacultyCreateExam(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(r.Context())
 
+	shuffleQ := true
+	if req.ShuffleQuestions != nil {
+		shuffleQ = *req.ShuffleQuestions
+	}
+	shuffleOpts := true
+	if req.ShuffleOptions != nil {
+		shuffleOpts = *req.ShuffleOptions
+	}
+
 	var e ExamDTO
 	err = tx.QueryRow(r.Context(), `
-		insert into exams (code, title, description, is_graded, status, duration_minutes, max_ai_prompts, allowed_language_ids, starts_at, ends_at)
-		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-		returning id, coalesce(code, ''), title, description, is_graded, status, duration_minutes, max_ai_prompts, allowed_language_ids, starts_at, ends_at, created_at, updated_at
-	`, req.Code, req.Title, req.Description, req.IsGraded, req.Status, req.DurationMinutes, req.MaxAIPrompts, req.AllowedLanguageIDs, req.StartsAt, req.EndsAt).Scan(
-		&e.ID, &e.Code, &e.Title, &e.Description, &e.IsGraded, &e.Status, &e.DurationMinutes, &e.MaxAIPrompts, &e.AllowedLanguageIDs, &e.StartsAt, &e.EndsAt, &e.CreatedAt, &e.UpdatedAt,
+		insert into exams (code, title, description, is_graded, status, duration_minutes, max_ai_prompts, allowed_language_ids, shuffle_questions, shuffle_options, starts_at, ends_at)
+		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		returning id, coalesce(code, ''), title, description, is_graded, status, duration_minutes, max_ai_prompts, allowed_language_ids, shuffle_questions, shuffle_options, starts_at, ends_at, created_at, updated_at
+	`, req.Code, req.Title, req.Description, req.IsGraded, req.Status, req.DurationMinutes, req.MaxAIPrompts, req.AllowedLanguageIDs, shuffleQ, shuffleOpts, req.StartsAt, req.EndsAt).Scan(
+		&e.ID, &e.Code, &e.Title, &e.Description, &e.IsGraded, &e.Status, &e.DurationMinutes, &e.MaxAIPrompts, &e.AllowedLanguageIDs, &e.ShuffleQuestions, &e.ShuffleOptions, &e.StartsAt, &e.EndsAt, &e.CreatedAt, &e.UpdatedAt,
 	)
 	if err != nil {
 		slog.Error("create exam failed", "err", err)
@@ -428,15 +441,25 @@ func (a *App) handleFacultyUpdateExam(w http.ResponseWriter, r *http.Request) {
 		from exams where id = $1::uuid
 	`, examID).Scan(&before.ID, &before.Code, &before.Title, &before.Status, &before.IsGraded, &before.DurationMinutes, &before.MaxAIPrompts)
 
+	shuffleQ := true
+	if req.ShuffleQuestions != nil {
+		shuffleQ = *req.ShuffleQuestions
+	}
+	shuffleOpts := true
+	if req.ShuffleOptions != nil {
+		shuffleOpts = *req.ShuffleOptions
+	}
+
 	var e ExamDTO
 	err = tx.QueryRow(r.Context(), `
 		update exams
 		set code = $2, title = $3, description = $4, is_graded = $5, status = $6,
-		    duration_minutes = $7, max_ai_prompts = $8, allowed_language_ids = $9, starts_at = $10, ends_at = $11, updated_at = now()
+		    duration_minutes = $7, max_ai_prompts = $8, allowed_language_ids = $9,
+		    shuffle_questions = $10, shuffle_options = $11, starts_at = $12, ends_at = $13, updated_at = now()
 		where id = $1::uuid
-		returning id, coalesce(code, ''), title, description, is_graded, status, duration_minutes, max_ai_prompts, allowed_language_ids, starts_at, ends_at, created_at, updated_at
-	`, examID, req.Code, req.Title, req.Description, req.IsGraded, req.Status, req.DurationMinutes, req.MaxAIPrompts, req.AllowedLanguageIDs, req.StartsAt, req.EndsAt).Scan(
-		&e.ID, &e.Code, &e.Title, &e.Description, &e.IsGraded, &e.Status, &e.DurationMinutes, &e.MaxAIPrompts, &e.AllowedLanguageIDs, &e.StartsAt, &e.EndsAt, &e.CreatedAt, &e.UpdatedAt,
+		returning id, coalesce(code, ''), title, description, is_graded, status, duration_minutes, max_ai_prompts, allowed_language_ids, shuffle_questions, shuffle_options, starts_at, ends_at, created_at, updated_at
+	`, examID, req.Code, req.Title, req.Description, req.IsGraded, req.Status, req.DurationMinutes, req.MaxAIPrompts, req.AllowedLanguageIDs, shuffleQ, shuffleOpts, req.StartsAt, req.EndsAt).Scan(
+		&e.ID, &e.Code, &e.Title, &e.Description, &e.IsGraded, &e.Status, &e.DurationMinutes, &e.MaxAIPrompts, &e.AllowedLanguageIDs, &e.ShuffleQuestions, &e.ShuffleOptions, &e.StartsAt, &e.EndsAt, &e.CreatedAt, &e.UpdatedAt,
 	)
 	if err != nil {
 		if isInvalidUUID(err) || errors.Is(err, pgx.ErrNoRows) {
@@ -828,12 +851,13 @@ func (a *App) handleFacultyDeleteQuestion(w http.ResponseWriter, r *http.Request
 func (a *App) handleFacultyGenerateQuestions(w http.ResponseWriter, r *http.Request) {
 	var req GenerateQuestionsReq
 	if err := decodeJSON(w, r, &req); err != nil {
-		http.Error(w, "invalid request body", http.StatusBadRequest)
+		writeProblem(w, r, http.StatusBadRequest, "invalid_body", "Invalid request body")
 		return
 	}
 	req.Topic = strings.TrimSpace(req.Topic)
+	req.ExamID = strings.TrimSpace(req.ExamID)
 	if req.Topic == "" {
-		http.Error(w, "topic is required", http.StatusBadRequest)
+		writeProblem(w, r, http.StatusBadRequest, "missing_topic", "Topic or syllabus area is required")
 		return
 	}
 	req.Type = strings.ToUpper(strings.TrimSpace(req.Type))
@@ -847,17 +871,43 @@ func (a *App) handleFacultyGenerateQuestions(w http.ResponseWriter, r *http.Requ
 	if req.Count < 1 {
 		req.Count = 1
 	}
-	if req.Count > 5 {
-		req.Count = 5
+	if req.Count > 20 {
+		req.Count = 20
+	}
+	if req.TestCasesCount < 1 {
+		req.TestCasesCount = 3
+	}
+	if req.TestCasesCount > 10 {
+		req.TestCasesCount = 10
 	}
 	if !allowedLanguageIDs[req.DefaultLanguageID] {
 		req.DefaultLanguageID = 71
 	}
 
+	// Include summaries of already existing questions in this assessment so AI avoids duplicates.
+	if req.ExamID != "" {
+		qRows, qErr := a.DB.Query(r.Context(), `
+			select type, title, left(regexp_replace(prompt, E'[\\r\\n]+', ' ', 'g'), 140)
+			from questions
+			where exam_id = $1::uuid
+			order by order_index asc, created_at asc
+			limit 50
+		`, req.ExamID)
+		if qErr == nil {
+			for qRows.Next() {
+				var qType, qTitle, qSnippet string
+				if sErr := qRows.Scan(&qType, &qTitle, &qSnippet); sErr == nil {
+					req.ExistingQuestions = append(req.ExistingQuestions, "["+qType+"] "+qTitle+" — "+qSnippet)
+				}
+			}
+			qRows.Close()
+		}
+	}
+
 	questions, model, err := a.generateQuestionsWithAI(r.Context(), req)
 	if err != nil {
 		slog.Error("ai question generation failed", "err", err, "model", model)
-		http.Error(w, "Failed to generate questions: "+err.Error(), http.StatusBadGateway)
+		writeProblem(w, r, http.StatusBadGateway, "ai_generation_failed", "Failed to generate questions. Please try again with a smaller batch or check AI provider settings.")
 		return
 	}
 

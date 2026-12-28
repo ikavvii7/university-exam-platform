@@ -225,11 +225,14 @@ func (a *App) callOllama(ctx context.Context, messages []map[string]string) (str
 }
 
 type GenerateQuestionsReq struct {
-	Topic             string `json:"topic"`
-	Type              string `json:"type"`       // CODING, MCQ, MIXED
-	Difficulty        string `json:"difficulty"` // EASY, MEDIUM, HARD
-	Count             int    `json:"count"`
-	DefaultLanguageID int    `json:"default_language_id"`
+	ExamID            string   `json:"exam_id,omitempty"`
+	Topic             string   `json:"topic"`
+	Type              string   `json:"type"`       // CODING, MCQ, MIXED
+	Difficulty        string   `json:"difficulty"` // EASY, MEDIUM, HARD
+	Count             int      `json:"count"`
+	TestCasesCount    int      `json:"test_cases_count"`
+	DefaultLanguageID int      `json:"default_language_id"`
+	ExistingQuestions []string `json:"-"`
 }
 
 type GeneratedQuestion struct {
@@ -266,6 +269,13 @@ func extractJSONPayload(raw string) string {
 }
 
 func (a *App) generateQuestionsWithAI(ctx context.Context, req GenerateQuestionsReq) ([]GeneratedQuestion, string, error) {
+	if req.TestCasesCount < 1 {
+		req.TestCasesCount = 3
+	}
+	if req.TestCasesCount > 10 {
+		req.TestCasesCount = 10
+	}
+
 	langName := "Python 3"
 	switch req.DefaultLanguageID {
 	case 50:
@@ -284,8 +294,8 @@ Return STRICT JSON only (no prose, no markdown fences) matching this schema:
   "questions": [
     {
       "type": "CODING" | "MCQ",
-      "title": "Short title",
-      "prompt": "Clear problem statement with input/output format and constraints for CODING",
+      "title": "Short neutral title",
+      "prompt": "Clear problem statement in Markdown with input/output format and constraints for CODING",
       "starter_code": "Minimal starter comment/skeleton for CODING, empty string for MCQ",
       "default_language_id": 71,
       "sample_input": "Example stdin for CODING, empty for MCQ",
@@ -296,14 +306,38 @@ Return STRICT JSON only (no prose, no markdown fences) matching this schema:
     }
   ]
 }
-Rules:
-- For MCQ: include exactly 4 options labeled A, B, C, D with EXACTLY ONE option having "is_correct": true. Leave test_cases empty.
-- For CODING: include 3 accurate test_cases (1st with is_hidden: false matching sample_input/sample_output, 2nd and 3rd with is_hidden: true covering edge cases). Ensure test case points sum to question points. Leave options empty.
-- Never include extra keys or trailing commas.`
+Critical rules:
+1. NEVER reveal the solution technique, algorithm, or data structure in the question "title" or in Markdown headings inside "prompt". Use neutral, scenario-based titles and generic headings like "## Task", "## Input Format", "## Output Format", "## Constraints".
+   - Bad: "Balanced Parentheses using Stack", "Graph BFS Traversal", "Binary Search Lookup"
+   - Good: "Bracket Validator", "Shortest Hop Order", "Sorted Inventory Query"
+2. For MCQ: include exactly 4 options labeled A, B, C, D with EXACTLY ONE option having "is_correct": true. Leave test_cases empty. Do NOT state the answer or underlying trick in the title or headings.
+3. For CODING: include EXACTLY the requested number of accurate test_cases (1st with is_hidden: false matching sample_input/sample_output; remaining mostly is_hidden: true covering boundary and edge cases). Ensure test case points sum to question points. Leave options empty.
+4. When existing exam questions are provided, DO NOT duplicate or closely paraphrase them — cover fresh, complementary scenarios and concepts.
+5. Never include extra keys or trailing commas.`
+
+	var existingBlock string
+	if len(req.ExistingQuestions) > 0 {
+		var sb strings.Builder
+		sb.WriteString("\nExisting questions already in this assessment (do NOT duplicate or paraphrase):\n")
+		for i, eq := range req.ExistingQuestions {
+			sb.WriteString(fmt.Sprintf("%d. %s\n", i+1, eq))
+		}
+		existingBlock = sb.String()
+	}
+
+	var langLine string
+	if req.Type == "MCQ" {
+		langLine = ""
+	} else {
+		langLine = fmt.Sprintf(
+			"Preferred coding language: %s (language_id=%d).\nTest cases per CODING question: %d.\n",
+			langName, req.DefaultLanguageID, req.TestCasesCount,
+		)
+	}
 
 	userPrompt := fmt.Sprintf(
-		"Generate %d university exam question(s).\nTopic: %s\nType: %s\nDifficulty: %s\nPreferred coding language: %s (language_id=%d).\nDouble-check every expected_output and correct MCQ answer before responding.",
-		req.Count, req.Topic, req.Type, req.Difficulty, langName, req.DefaultLanguageID,
+		"Generate %d distinct university exam question(s).\nTopic / Syllabus: %s\nType: %s\nDifficulty: %s\n%s%sDouble-check every expected_output and correct MCQ answer before responding.",
+		req.Count, req.Topic, req.Type, req.Difficulty, langLine, existingBlock,
 	)
 
 	raw, model, _, _, err := a.callLLM(ctx, []map[string]string{

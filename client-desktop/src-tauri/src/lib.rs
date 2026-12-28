@@ -90,9 +90,19 @@ pub fn run() {
         .setup(|app| {
             log_event("Client started");
             if let Some(window) = app.get_webview_window("main") {
-                if let Some(st) = load_window_state() {
-                    let _ = window.set_size(PhysicalSize::new(st.width, st.height));
-                    let _ = window.set_position(PhysicalPosition::new(st.x, st.y));
+                // Only restore manual size/position when not fullscreen or maximized,
+                // otherwise Windows tears fullscreen windows into misaligned borderless boxes.
+                let is_fs = window.is_fullscreen().unwrap_or(false);
+                let is_max = window.is_maximized().unwrap_or(false);
+                if !is_fs && !is_max {
+                    if let Some(st) = load_window_state() {
+                        if st.x >= 0 && st.y >= 0 {
+                            let _ = window.set_size(PhysicalSize::new(st.width, st.height));
+                            let _ = window.set_position(PhysicalPosition::new(st.x, st.y));
+                        }
+                    } else {
+                        let _ = window.center();
+                    }
                 }
             }
             Ok(())
@@ -101,7 +111,9 @@ pub fn run() {
             let state = window.state::<Mutex<WindowState>>();
             match event {
                 WindowEvent::Resized(size) => {
-                    if size.width >= 800 && size.height >= 500 {
+                    let is_fs = window.is_fullscreen().unwrap_or(false);
+                    let is_max = window.is_maximized().unwrap_or(false);
+                    if !is_fs && !is_max && size.width >= 800 && size.height >= 500 {
                         if let Ok(mut st) = state.lock() {
                             st.width = size.width;
                             st.height = size.height;
@@ -109,7 +121,9 @@ pub fn run() {
                     }
                 }
                 WindowEvent::Moved(pos) => {
-                    if pos.x >= -1000 && pos.y >= -1000 {
+                    let is_fs = window.is_fullscreen().unwrap_or(false);
+                    let is_max = window.is_maximized().unwrap_or(false);
+                    if !is_fs && !is_max && pos.x >= 0 && pos.y >= 0 {
                         if let Ok(mut st) = state.lock() {
                             st.x = pos.x;
                             st.y = pos.y;

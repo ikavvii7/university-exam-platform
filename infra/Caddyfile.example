@@ -1,0 +1,37 @@
+# Caddyfile for University Assessment Platform (LAN / HTTPS)
+# Copy to /etc/caddy/Caddyfile and adjust the hostname/IP and dist path.
+
+exams.lab.local {
+    # Uses Caddy's local CA for internal lab HTTPS.
+    # For public testing with a real domain, remove "tls internal" for automatic Let's Encrypt.
+    tls internal
+
+    encode zstd gzip
+
+    header {
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "no-referrer"
+        -Server
+    }
+
+    # Proxy backend API & health probes to the Go server on loopback
+    handle /api/* {
+        reverse_proxy 127.0.0.1:8080 {
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Forwarded-Proto {scheme}
+        }
+    }
+
+    handle /health* {
+        reverse_proxy 127.0.0.1:8080
+    }
+
+    # Serve static Faculty Web Console (restrict this route to faculty subnet if desired)
+    handle {
+        root * /opt/university-exam-platform/faculty-web/dist
+        try_files {path} /index.html
+        file_server
+    }
+}

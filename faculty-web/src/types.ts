@@ -43,6 +43,8 @@ export interface ExamSummary {
   duration_minutes: number;
   max_ai_prompts: number;
   allowed_language_ids?: number[];
+  shuffle_questions?: boolean;
+  shuffle_options?: boolean;
   starts_at: string | null;
   ends_at: string | null;
   question_count: number;

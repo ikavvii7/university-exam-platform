@@ -3,10 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"math/rand"
 	"net/http"
 	"strconv"
 	"strings"
@@ -14,6 +17,20 @@ import (
 
 	"github.com/jackc/pgx/v5"
 )
+
+// deterministicShuffle performs a stable Fisher-Yates shuffle seeded by SHA-256(seed)
+// so every candidate receives a unique yet reconnect-safe question/option order.
+func deterministicShuffle[T any](items []T, seed string) {
+	if len(items) <= 1 {
+		return
+	}
+	sum := sha256.Sum256([]byte(seed))
+	s := int64(binary.BigEndian.Uint64(sum[:8]))
+	rng := rand.New(rand.NewSource(s))
+	rng.Shuffle(len(items), func(i, j int) {
+		items[i], items[j] = items[j], items[i]
+	})
+}
 
 type judge0Result struct {
 	Stdout        *string `json:"stdout"`
@@ -137,7 +154,7 @@ func ptrStr(p *string) string {
 	return *p
 }
 
-func (a *App) loadQuestionsForStudent(ctx context.Context, examID string) ([]QuestionDTO, error) {
+func (a *App) loadQuestionsForStudent(ctx context.Context, examID, sessionID string, shuffleQ, shuffleOpts bool) ([]QuestionDTO, error) {
 	rows, err := a.DB.Query(ctx, `
 		select id, order_index, type, title, prompt, starter_code, default_language_id, sample_input, sample_output, points
 		from questions
@@ -233,6 +250,29 @@ func (a *App) loadQuestionsForStudent(ctx context.Context, examID string) ([]Que
 		}
 	}
 
+	if shuffleQ && sessionID != "" {
+		deterministicShuffle(questions, sessionID+":q:"+examID)
+		for i := range questions {
+			questions[i].OrderIndex = i + 1
+		}
+	}
+
+	if shuffleOpts && sessionID != "" {
+		labels := []string{"A", "B", "C", "D", "E", "F", "G", "H"}
+		for i := range questions {
+			if questions[i].Type != "MCQ" || len(questions[i].Options) <= 1 {
+				continue
+			}
+			deterministicShuffle(questions[i].Options, sessionID+":opt:"+questions[i].ID)
+			for j := range questions[i].Options {
+				questions[i].Options[j].OrderIndex = j + 1
+				if j < len(labels) {
+					questions[i].Options[j].Label = labels[j]
+				}
+			}
+		}
+	}
+
 	return questions, nil
 }
 
@@ -269,6 +309,8 @@ type resolvedExam struct {
 	DurationMinutes    int
 	MaxAIPrompts       int
 	AllowedLanguageIDs []int
+	ShuffleQuestions   bool
+	ShuffleOptions     bool
 	StartsAt           *time.Time
 	EndsAt             *time.Time
 }
@@ -278,7 +320,7 @@ func (a *App) resolveExam(ctx context.Context, identifier string) (*resolvedExam
 	var e resolvedExam
 	// Match by exact UUID or case-insensitive short code (with or without hyphen).
 	err := a.DB.QueryRow(ctx, `
-		select id, coalesce(code, ''), title, description, status, is_graded, duration_minutes, max_ai_prompts, allowed_language_ids, starts_at, ends_at
+		select id, coalesce(code, ''), title, description, status, is_graded, duration_minutes, max_ai_prompts, allowed_language_ids, shuffle_questions, shuffle_options, starts_at, ends_at
 		from exams
 		where id::text = $1
 		   or upper(coalesce(code, '')) = upper($1)
@@ -286,7 +328,8 @@ func (a *App) resolveExam(ctx context.Context, identifier string) (*resolvedExam
 		limit 1
 	`, ident).Scan(
 		&e.ID, &e.Code, &e.Title, &e.Description, &e.Status, &e.IsGraded,
-		&e.DurationMinutes, &e.MaxAIPrompts, &e.AllowedLanguageIDs, &e.StartsAt, &e.EndsAt,
+		&e.DurationMinutes, &e.MaxAIPrompts, &e.AllowedLanguageIDs,
+		&e.ShuffleQuestions, &e.ShuffleOptions, &e.StartsAt, &e.EndsAt,
 	)
 	if err != nil {
 		return nil, err
@@ -494,7 +537,7 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	questions, err := a.loadQuestionsForStudent(r.Context(), exam.ID)
+	questions, err := a.loadQuestionsForStudent(r.Context(), exam.ID, sessionID, exam.ShuffleQuestions, exam.ShuffleOptions)
 	if err != nil {
 		slog.Error("failed to load questions", "err", err, "exam_id", exam.ID)
 		http.Error(w, "failed to load exam questions", http.StatusInternalServerError)
