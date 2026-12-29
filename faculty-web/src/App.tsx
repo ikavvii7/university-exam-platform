@@ -160,15 +160,31 @@ function statusTagClass(status: string): string {
 const PREFS_KEY = "uep_faculty_prefs_v1";
 const DRAFT_KEY_PREFIX = "uep_faculty_qdraft_v1:";
 
-function readInitialURLState(): { exam: string | null; tab: FacultyTab; q: string } {
+function readInitialURLState(): {
+  view: "dashboard" | "exam";
+  exam: string | null;
+  tab: FacultyTab;
+  q: string;
+  status: "ALL" | ExamStatus;
+} {
   try {
     const sp = new URLSearchParams(window.location.search);
+    const exam = sp.get("exam");
     const t = sp.get("tab");
     const tab: FacultyTab =
       t === "settings" || t === "submissions" || t === "audit" || t === "questions" ? t : "questions";
-    return { exam: sp.get("exam"), tab, q: sp.get("q") || "" };
+    const s = sp.get("status");
+    const status: "ALL" | ExamStatus =
+      s === "DRAFT" || s === "PUBLISHED" || s === "CLOSED" ? s : "ALL";
+    return {
+      view: exam ? "exam" : "dashboard",
+      exam,
+      tab,
+      q: sp.get("q") || "",
+      status,
+    };
   } catch {
-    return { exam: null, tab: "questions", q: "" };
+    return { view: "dashboard", exam: null, tab: "questions", q: "", status: "ALL" };
   }
 }
 
@@ -215,9 +231,9 @@ export default function App() {
   );
 
   const [initialURL] = useState(readInitialURLState);
-  const [view, setView] = useState<"dashboard" | "exam">(() => (initialURL.exam ? "exam" : "dashboard"));
-  const [dashSearch, setDashSearch] = useState("");
-  const [dashStatusFilter, setDashStatusFilter] = useState<"ALL" | ExamStatus>("ALL");
+  const [view, setView] = useState<"dashboard" | "exam">(initialURL.view);
+  const [dashSearch, setDashSearch] = useState(() => (initialURL.view === "dashboard" ? initialURL.q : ""));
+  const [dashStatusFilter, setDashStatusFilter] = useState<"ALL" | ExamStatus>(initialURL.status);
   const [initialPrefs] = useState(readLayoutPrefs);
 
   const [keyInput, setKeyInput] = useState("");
@@ -550,20 +566,80 @@ export default function App() {
     }
   }, [sidebarWidth, sidebarCollapsed, previewWidth, showPreview, liveEnabled]);
 
-  // Sync active exam, tab, and search query to URL query parameters.
+  // Track last route tuple so real navigation pushes history entries while filter typing replaces.
+  const lastNavKeyRef = useRef<string>("");
+  const skipPushRef = useRef(false);
+
+  // Sync view, active exam, tab, and search/status filters with the URL & browser history.
   useEffect(() => {
     if (!authed) return;
-    const sp = new URLSearchParams(window.location.search);
-    if (selectedExamId) sp.set("exam", selectedExamId);
-    else sp.delete("exam");
-    sp.set("tab", tab);
-    if (debouncedAuditQuery.trim()) sp.set("q", debouncedAuditQuery.trim());
-    else sp.delete("q");
-    const next = `${window.location.pathname}?${sp.toString()}`;
-    if (next !== `${window.location.pathname}${window.location.search}`) {
-      window.history.replaceState(null, "", next);
+    const sp = new URLSearchParams();
+    if (view === "exam" && selectedExamId) {
+      sp.set("exam", selectedExamId);
+      sp.set("tab", tab);
+      if (tab === "audit" && debouncedAuditQuery.trim()) {
+        sp.set("q", debouncedAuditQuery.trim());
+      }
+    } else {
+      if (dashStatusFilter !== "ALL") sp.set("status", dashStatusFilter);
+      if (dashSearch.trim()) sp.set("q", dashSearch.trim());
     }
-  }, [authed, selectedExamId, tab, debouncedAuditQuery]);
+    const qs = sp.toString();
+    const next = qs ? `${window.location.pathname}?${qs}` : window.location.pathname;
+    const current = `${window.location.pathname}${window.location.search}`;
+    const navKey = view === "exam" ? `exam:${selectedExamId}:${tab}` : "dashboard";
+
+    if (next !== current) {
+      if (skipPushRef.current || lastNavKeyRef.current === "" || lastNavKeyRef.current === navKey) {
+        window.history.replaceState(null, "", next);
+      } else {
+        window.history.pushState(null, "", next);
+      }
+    }
+    lastNavKeyRef.current = navKey;
+    skipPushRef.current = false;
+  }, [authed, view, selectedExamId, tab, debouncedAuditQuery, dashStatusFilter, dashSearch]);
+
+  // Support browser Back / Forward buttons cleanly across Dashboard, exams, and tabs.
+  useEffect(() => {
+    const onPopState = () => {
+      const next = readInitialURLState();
+      skipPushRef.current = true;
+      setView(next.view);
+      if (next.view === "exam") {
+        if (next.exam) setSelectedExamId(next.exam);
+        setTab(next.tab);
+        setAuditFilter(next.tab === "audit" ? next.q : "");
+        setDebouncedAuditQuery(next.tab === "audit" ? next.q : "");
+      } else {
+        setDashStatusFilter(next.status);
+        setDashSearch(next.q);
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  // Keep browser tab title synchronized with current view and assessment.
+  useEffect(() => {
+    if (!authed) {
+      document.title = "Sign In · Faculty Console";
+      return;
+    }
+    if (view === "dashboard" || !selectedExam) {
+      document.title = "Dashboard · Faculty Console";
+      return;
+    }
+    const tabLabel =
+      tab === "questions"
+        ? "Questions"
+        : tab === "submissions"
+          ? "Submissions"
+          : tab === "audit"
+            ? "Audit Logs"
+            : "Settings";
+    document.title = `${tabLabel} · ${selectedExam.title} · Faculty Console`;
+  }, [authed, view, selectedExam, tab]);
 
   // Auto-persist dirty question drafts so refreshes never destroy in-progress authoring.
   useEffect(() => {
@@ -700,6 +776,11 @@ export default function App() {
     setKeyInput("");
     setExams([]);
     setSelectedExamId(null);
+    setView("dashboard");
+    setDashSearch("");
+    setDashStatusFilter("ALL");
+    lastNavKeyRef.current = "";
+    window.history.replaceState(null, "", window.location.pathname);
   }
 
   async function handleCreateExam(e: React.FormEvent) {
@@ -790,6 +871,7 @@ export default function App() {
       setSessionsTotal(0);
       setAuditLogs([]);
       setAuditTotal(0);
+      setView("dashboard");
       flash("success", `Deleted "${selectedExam.title}".`);
     } catch (err: any) {
       flash("danger", err.message || "Failed to delete exam");
@@ -3240,6 +3322,7 @@ export default function App() {
                 group: "Create",
                 icon: <Code2 size={13} />,
                 run: () => {
+                  setView("exam");
                   setTab("questions");
                   startNewQuestion("CODING");
                 },
@@ -3250,6 +3333,7 @@ export default function App() {
                 group: "Create",
                 icon: <ListChecks size={13} />,
                 run: () => {
+                  setView("exam");
                   setTab("questions");
                   startNewQuestion("MCQ");
                 },
@@ -3259,35 +3343,51 @@ export default function App() {
                 label: "Generate Questions with AI",
                 group: "Create",
                 icon: <Sparkles size={13} />,
-                run: () => setShowGenModal(true),
+                run: () => {
+                  setView("exam");
+                  setTab("questions");
+                  setShowGenModal(true);
+                },
               },
               {
                 id: "tab-questions",
                 label: "Go to Questions",
                 group: "Tab",
                 icon: <FileText size={13} />,
-                run: () => setTab("questions"),
+                run: () => {
+                  setView("exam");
+                  setTab("questions");
+                },
               },
               {
                 id: "tab-submissions",
                 label: "Go to Submissions",
                 group: "Tab",
                 icon: <Users size={13} />,
-                run: () => setTab("submissions"),
+                run: () => {
+                  setView("exam");
+                  setTab("submissions");
+                },
               },
               {
                 id: "tab-audit",
                 label: "Go to Audit Logs",
                 group: "Tab",
                 icon: <ShieldAlert size={13} />,
-                run: () => setTab("audit"),
+                run: () => {
+                  setView("exam");
+                  setTab("audit");
+                },
               },
               {
                 id: "tab-settings",
                 label: "Go to Settings",
                 group: "Tab",
                 icon: <Settings size={13} />,
-                run: () => setTab("settings"),
+                run: () => {
+                  setView("exam");
+                  setTab("settings");
+                },
               },
             );
           }
@@ -3298,11 +3398,10 @@ export default function App() {
               group: "Switch",
               hint: ex.code,
               run: () => {
-                if (ex.id !== selectedExamId) {
-                  guardUnsaved(qDirty || settingsDirty, "Discard unsaved changes before switching assessments?", () =>
-                    setSelectedExamId(ex.id),
-                  );
-                }
+                guardUnsaved(qDirty || settingsDirty, "Discard unsaved changes before switching assessments?", () => {
+                  setSelectedExamId(ex.id);
+                  setView("exam");
+                });
               },
             });
           }
