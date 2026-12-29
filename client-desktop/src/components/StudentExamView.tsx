@@ -388,6 +388,40 @@ export function StudentExamView({
     }
   }, [session.session_id, session.session_token]);
 
+  // Disable copy/cut outside editable inputs & Monaco code editor during the exam.
+  useEffect(() => {
+    if (submittedAt) return;
+    const isEditableTarget = (el: EventTarget | null): boolean => {
+      if (!(el instanceof Element)) return false;
+      return Boolean(el.closest(".monaco-editor, input, textarea"));
+    };
+    const blockCopy = (e: ClipboardEvent) => {
+      if (!isEditableTarget(e.target)) {
+        e.preventDefault();
+      }
+    };
+    const blockInspect = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+      if (
+        e.key === "F12" ||
+        (mod && e.shiftKey && (key === "i" || key === "j" || key === "c")) ||
+        (mod && (key === "p" || key === "u"))
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+    document.addEventListener("copy", blockCopy);
+    document.addEventListener("cut", blockCopy);
+    document.addEventListener("keydown", blockInspect, true);
+    return () => {
+      document.removeEventListener("copy", blockCopy);
+      document.removeEventListener("cut", blockCopy);
+      document.removeEventListener("keydown", blockInspect, true);
+    };
+  }, [submittedAt]);
+
   // Server-synced countdown tick
   useEffect(() => {
     if (submittedAt) return;

@@ -97,6 +97,12 @@ export default function App() {
           setPreview(null);
           setAckRules(false);
           setError("");
+          setRollNumber("");
+          setExamCode("");
+          try {
+            sessionStorage.removeItem("uep_last_exam_code");
+            sessionStorage.removeItem("uep_last_roll");
+          } catch {}
         }}
       />
     );
@@ -330,7 +336,7 @@ export default function App() {
   return (
     <div className="center-screen">
       <div style={{ position: "fixed", top: 12, right: 12, zIndex: 20 }}>{a11yControl}</div>
-      <form className="auth-card" onSubmit={handlePreview} noValidate>
+      <form className="auth-card" onSubmit={handlePreview} autoComplete="off" noValidate>
         <div className="brand-label">University Assessment Portal</div>
         <h1>Candidate Sign In</h1>
         <p className="auth-subtitle">Enter the assessment code provided by your instructor.</p>
@@ -345,8 +351,13 @@ export default function App() {
           <input
             ref={examCodeRef}
             id="exam-code"
+            name="uep-code-no-fill"
             className="input mono"
-            placeholder="e.g., K7M-4P2"
+            placeholder="Exam code"
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="characters"
+            spellCheck={false}
             value={examCode}
             aria-invalid={Boolean(touched.examCode && fieldErrors.examCode)}
             aria-describedby={touched.examCode && fieldErrors.examCode ? "exam-code-error" : undefined}
@@ -374,8 +385,13 @@ export default function App() {
           <input
             ref={rollNumberRef}
             id="roll-number"
+            name="uep-roll-no-fill"
             className="input"
-            placeholder="e.g., 25MX114"
+            placeholder="Roll number"
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="none"
+            spellCheck={false}
             value={rollNumber}
             aria-invalid={Boolean(touched.rollNumber && fieldErrors.rollNumber)}
             aria-describedby={touched.rollNumber && fieldErrors.rollNumber ? "roll-number-error" : undefined}

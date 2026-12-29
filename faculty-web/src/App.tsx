@@ -1115,7 +1115,7 @@ export default function App() {
     return (
       <div className="center-screen">
         <div style={{ position: "fixed", top: 12, right: 12, zIndex: 20 }}>{a11yControl}</div>
-        <form className="auth-card" onSubmit={handleSignIn} noValidate>
+        <form className="auth-card" onSubmit={handleSignIn} autoComplete="off" noValidate>
           <div className="auth-brand">University Assessment Platform</div>
           <h1>Faculty Console</h1>
           <p className="auth-subtitle">Sign in with your instructor access key.</p>
@@ -1124,9 +1124,14 @@ export default function App() {
             <input
               ref={facultyKeyRef}
               id="faculty-key"
+              name="uep-faculty-key"
               type="password"
               className="input"
               placeholder="Enter access key"
+              autoComplete="new-password"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
               value={keyInput}
               aria-invalid={Boolean(authTouched && authError)}
               aria-describedby={authError ? "faculty-key-error" : undefined}
@@ -3131,13 +3136,18 @@ export default function App() {
           <p style={{ margin: "0 0 12px", color: "var(--fg-muted)" }}>
             Your faculty session expired. Re-enter your access key to continue without losing unsaved edits.
           </p>
-          <form id="reauth-form" onSubmit={handleReauth}>
+          <form id="reauth-form" onSubmit={handleReauth} autoComplete="off">
             <div className="field" style={{ marginBottom: 0 }}>
               <label htmlFor="reauth-key-input">Access Key</label>
               <input
                 id="reauth-key-input"
+                name="uep-reauth-key"
                 type="password"
                 className="input"
+                autoComplete="new-password"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
                 value={reauthKey}
                 onChange={(e) => setReauthKey(e.target.value)}
                 required

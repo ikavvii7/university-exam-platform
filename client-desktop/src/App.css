@@ -124,6 +124,16 @@ body,
   color: var(--fg-default);
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+input,
+textarea,
+.monaco-editor,
+.monaco-editor * {
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 button,
@@ -623,7 +633,8 @@ textarea:focus-visible {
   color: var(--fg-default);
   overflow-wrap: anywhere;
   word-break: break-word;
-  user-select: text;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .md-content > *:first-child {
@@ -1175,7 +1186,8 @@ textarea:focus-visible {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   word-break: break-word;
-  user-select: text;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .console-pre.danger {
@@ -1328,7 +1340,8 @@ textarea:focus-visible {
   line-height: 1.5;
   overflow-wrap: anywhere;
   word-break: break-word;
-  user-select: text;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .msg.user .msg-bubble {
