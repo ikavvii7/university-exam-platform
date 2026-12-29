@@ -3,6 +3,7 @@
 A tamper-resistant, high-concurrency university examination platform combining a **Tauri v2 (Rust) + React/Monaco** student desktop client, a standalone **React/Vite** faculty web console, a **Go** backend backed by **PostgreSQL** and **Redis**, sandboxed **Judge0 CE** code execution, and a rate-limited, audited **AI Exam Assistant** (`OpenRouter` or local `Ollama`).
 
 > **Documentation Audience:** New contributors and developers setting up or extending the platform.
+> - Formal Technical Project Report → [docs/TECHNICAL_REPORT.md](docs/TECHNICAL_REPORT.md)
 > - Architecture & Diagrams → [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 > - Architecture Decision Records → [docs/ADRs.md](docs/ADRs.md)
 > - REST API, Error Codes & Outbox Events → [docs/API_REFERENCE.md](docs/API_REFERENCE.md)
