@@ -268,6 +268,108 @@ func extractJSONPayload(raw string) string {
 	return s
 }
 
+type rawGeneratedQuestion struct {
+	Type              string         `json:"type"`
+	Title             string         `json:"title"`
+	Prompt            string         `json:"prompt"`
+	Question          string         `json:"question"`
+	Statement         string         `json:"statement"`
+	StarterCode       string         `json:"starter_code"`
+	DefaultLanguageID int            `json:"default_language_id"`
+	SampleInput       string         `json:"sample_input"`
+	SampleOutput      string         `json:"sample_output"`
+	Points            int            `json:"points"`
+	Options           []MCQOptionDTO `json:"options"`
+	TestCases         []TestCaseDTO  `json:"test_cases"`
+}
+
+func parseGeneratedQuestionsJSON(raw string, defaultLangID int) ([]GeneratedQuestion, error) {
+	cleaned := extractJSONPayload(raw)
+	var parsed struct {
+		Questions []rawGeneratedQuestion `json:"questions"`
+	}
+	if err := json.Unmarshal([]byte(cleaned), &parsed); err != nil {
+		return nil, fmt.Errorf("failed to parse generated JSON: %w", err)
+	}
+
+	labels := []string{"A", "B", "C", "D", "E", "F"}
+	out := make([]GeneratedQuestion, 0, len(parsed.Questions))
+	for _, rq := range parsed.Questions {
+		qType := strings.ToUpper(strings.TrimSpace(rq.Type))
+		if qType != "MCQ" {
+			qType = "CODING"
+		}
+		prompt := strings.TrimSpace(rq.Prompt)
+		if prompt == "" {
+			prompt = strings.TrimSpace(rq.Question)
+		}
+		if prompt == "" {
+			prompt = strings.TrimSpace(rq.Statement)
+		}
+		title := strings.TrimSpace(rq.Title)
+		if title == "" || prompt == "" {
+			continue
+		}
+
+		q := GeneratedQuestion{
+			Type:              qType,
+			Title:             title,
+			Prompt:            prompt,
+			StarterCode:       rq.StarterCode,
+			DefaultLanguageID: rq.DefaultLanguageID,
+			SampleInput:       rq.SampleInput,
+			SampleOutput:      rq.SampleOutput,
+			Points:            rq.Points,
+			Options:           rq.Options,
+			TestCases:         rq.TestCases,
+		}
+		if q.Points <= 0 {
+			if q.Type == "MCQ" {
+				q.Points = 5
+			} else {
+				q.Points = 10
+			}
+		}
+		if !allowedLanguageIDs[q.DefaultLanguageID] {
+			q.DefaultLanguageID = defaultLangID
+		}
+		if q.Type == "MCQ" {
+			opts := make([]MCQOptionDTO, 0, len(q.Options))
+			for j := range q.Options {
+				body := strings.TrimSpace(q.Options[j].Body)
+				if body == "" {
+					continue
+				}
+				lbl := strings.TrimSpace(q.Options[j].Label)
+				if lbl == "" && len(opts) < len(labels) {
+					lbl = labels[len(opts)]
+				}
+				opts = append(opts, MCQOptionDTO{
+					OrderIndex: len(opts) + 1,
+					Label:      lbl,
+					Body:       body,
+					IsCorrect:  q.Options[j].IsCorrect,
+				})
+			}
+			if len(opts) < 2 {
+				continue
+			}
+			q.Options = opts
+			q.TestCases = []TestCaseDTO{}
+		} else {
+			for j := range q.TestCases {
+				q.TestCases[j].OrderIndex = j + 1
+			}
+			q.Options = []MCQOptionDTO{}
+		}
+		out = append(out, q)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("AI returned no usable questions (missing title, prompt, or MCQ options)")
+	}
+	return out, nil
+}
+
 func (a *App) generateQuestionsWithAI(ctx context.Context, req GenerateQuestionsReq) ([]GeneratedQuestion, string, error) {
 	if req.TestCasesCount < 1 {
 		req.TestCasesCount = 3
@@ -294,12 +396,12 @@ Return STRICT JSON only (no prose, no markdown fences) matching this schema:
   "questions": [
     {
       "type": "CODING" | "MCQ",
-      "title": "Short neutral title",
-      "prompt": "Clear problem statement in Markdown with input/output format and constraints for CODING",
+      "title": "REQUIRED short neutral title for BOTH MCQ and CODING",
+      "prompt": "REQUIRED non-empty question text in Markdown for BOTH MCQ and CODING. For MCQ: write the complete question being asked. For CODING: write the problem statement with ## Task, ## Input Format, ## Output Format, and ## Constraints.",
       "starter_code": "Minimal starter comment/skeleton for CODING, empty string for MCQ",
       "default_language_id": 71,
-      "sample_input": "Example stdin for CODING, empty for MCQ",
-      "sample_output": "Exact expected stdout for sample_input, empty for MCQ",
+      "sample_input": "Example stdin for CODING, empty string for MCQ",
+      "sample_output": "Exact expected stdout for sample_input, empty string for MCQ",
       "points": 10,
       "options": [{"label": "A", "body": "...", "is_correct": false}, ...],
       "test_cases": [{"input": "...", "expected_output": "...", "is_hidden": false, "points": 5}, ...]
@@ -310,7 +412,7 @@ Critical rules:
 1. NEVER reveal the solution technique, algorithm, or data structure in the question "title" or in Markdown headings inside "prompt". Use neutral, scenario-based titles and generic headings like "## Task", "## Input Format", "## Output Format", "## Constraints".
    - Bad: "Balanced Parentheses using Stack", "Graph BFS Traversal", "Binary Search Lookup"
    - Good: "Bracket Validator", "Shortest Hop Order", "Sorted Inventory Query"
-2. For MCQ: include exactly 4 options labeled A, B, C, D with EXACTLY ONE option having "is_correct": true. Leave test_cases empty. Do NOT state the answer or underlying trick in the title or headings.
+2. For MCQ: BOTH "title" and "prompt" MUST be non-empty! NEVER leave "prompt" empty on an MCQ. Put ONLY the question stem in "prompt" (do NOT repeat A/B/C/D choices inside "prompt" — options are shuffled at exam time and rendered from "options"). Include exactly 4 options labeled A, B, C, D with EXACTLY ONE option having "is_correct": true. Leave test_cases empty. Do NOT state the answer or underlying trick in the title or headings.
 3. For CODING: include EXACTLY the requested number of accurate test_cases (1st with is_hidden: false matching sample_input/sample_output; remaining mostly is_hidden: true covering boundary and edge cases). Ensure test case points sum to question points. Leave options empty.
 4. When existing exam questions are provided, DO NOT duplicate or closely paraphrase them — cover fresh, complementary scenarios and concepts.
 5. Never include extra keys or trailing commas.`
@@ -348,46 +450,9 @@ Critical rules:
 		return nil, model, err
 	}
 
-	cleaned := extractJSONPayload(raw)
-	var parsed struct {
-		Questions []GeneratedQuestion `json:"questions"`
+	questions, err := parseGeneratedQuestionsJSON(raw, req.DefaultLanguageID)
+	if err != nil {
+		return nil, model, err
 	}
-	if err := json.Unmarshal([]byte(cleaned), &parsed); err != nil {
-		return nil, model, fmt.Errorf("failed to parse generated JSON: %w", err)
-	}
-
-	labels := []string{"A", "B", "C", "D", "E", "F"}
-	for i := range parsed.Questions {
-		q := &parsed.Questions[i]
-		q.Type = strings.ToUpper(strings.TrimSpace(q.Type))
-		if q.Type != "MCQ" {
-			q.Type = "CODING"
-		}
-		if q.Points <= 0 {
-			if q.Type == "MCQ" {
-				q.Points = 5
-			} else {
-				q.Points = 10
-			}
-		}
-		if !allowedLanguageIDs[q.DefaultLanguageID] {
-			q.DefaultLanguageID = req.DefaultLanguageID
-		}
-		if q.Type == "MCQ" {
-			for j := range q.Options {
-				q.Options[j].OrderIndex = j + 1
-				if q.Options[j].Label == "" && j < len(labels) {
-					q.Options[j].Label = labels[j]
-				}
-			}
-			q.TestCases = []TestCaseDTO{}
-		} else {
-			for j := range q.TestCases {
-				q.TestCases[j].OrderIndex = j + 1
-			}
-			q.Options = []MCQOptionDTO{}
-		}
-	}
-
-	return parsed.Questions, model, nil
+	return questions, model, nil
 }

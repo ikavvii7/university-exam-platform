@@ -40,6 +40,45 @@ func TestExtractJSONPayload(t *testing.T) {
 	}
 }
 
+func TestParseGeneratedQuestionsJSON(t *testing.T) {
+	raw := `{
+		"questions": [
+			{
+				"type": "MCQ",
+				"title": "Empty Prompt MCQ",
+				"prompt": "",
+				"options": [
+					{"label": "A", "body": "1", "is_correct": true},
+					{"label": "B", "body": "2", "is_correct": false}
+				]
+			},
+			{
+				"type": "MCQ",
+				"title": "Complexity Check",
+				"question": "Which growth rate is constant?",
+				"options": [
+					{"label": "A", "body": "O(1)", "is_correct": true},
+					{"label": "B", "body": "O(n)", "is_correct": false}
+				]
+			}
+		]
+	}`
+	qs, err := parseGeneratedQuestionsJSON(raw, 71)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(qs) != 1 || qs[0].Title != "Complexity Check" || qs[0].Prompt != "Which growth rate is constant?" {
+		t.Fatalf("unexpected parsed questions: %+v", qs)
+	}
+	if len(qs[0].Options) != 2 || qs[0].Options[0].OrderIndex != 1 {
+		t.Fatalf("unexpected parsed options: %+v", qs[0].Options)
+	}
+
+	if _, err := parseGeneratedQuestionsJSON(`{"questions":[{"type":"MCQ","title":"Bad","prompt":""}]}`, 71); err == nil {
+		t.Fatalf("expected error when no usable questions remain")
+	}
+}
+
 func TestScheduleAndDeadline(t *testing.T) {
 	now := time.Now()
 	future := now.Add(30 * time.Minute)

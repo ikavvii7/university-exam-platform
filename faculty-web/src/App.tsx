@@ -56,6 +56,7 @@ import { ToastStack, type ToastItem } from "./components/Toast";
 import { usePreferences } from "./theme";
 import {
   formatDateTime,
+  getLang,
   LANGUAGES,
   type AuditLog,
   type ExamStatus,
@@ -1111,7 +1112,12 @@ export default function App() {
         default_language_id: genForm.default_language_id,
       });
       setGenModel(res.model);
-      setGenDrafts(res.questions.map((q) => ({ ...q, selected: true })));
+      setGenDrafts(
+        res.questions.map((q) => ({
+          ...q,
+          selected: Boolean(q.title?.trim() && q.prompt?.trim()),
+        })),
+      );
     } catch (err: any) {
       flash("danger", err.message || "AI generation failed");
     } finally {
@@ -1123,6 +1129,11 @@ export default function App() {
     if (!selectedExamId) return;
     const chosen = genDrafts.filter((d) => d.selected);
     if (chosen.length === 0) return;
+    const invalid = chosen.filter((d) => !d.title?.trim() || !d.prompt?.trim());
+    if (invalid.length > 0) {
+      flash("danger", "Selected draft is missing a title or prompt. Uncheck it or regenerate.");
+      return;
+    }
     setSavingGenerated(true);
     try {
       let nextOrder = questions.length + 1;
@@ -2982,13 +2993,17 @@ export default function App() {
                 <h3>Generated Drafts</h3>
                 {genModel && <span className="tag mono">{genModel}</span>}
               </div>
-              {genDrafts.map((d, idx) => (
+              {genDrafts.map((d, idx) => {
+                const isValid = Boolean(d.title?.trim() && d.prompt?.trim());
+                const hasCorrect = d.type !== "MCQ" || d.options.some((o) => o.is_correct);
+                return (
                 <div key={idx} className="compact-row">
                   <label className="checkbox-row" style={{ alignItems: "flex-start", width: "100%" }}>
                     <input
                       type="checkbox"
                       style={{ marginTop: 3 }}
-                      checked={d.selected}
+                      checked={d.selected && isValid}
+                      disabled={!isValid}
                       onChange={(e) =>
                         setGenDrafts((prev) =>
                           prev.map((item, i) => (i === idx ? { ...item, selected: e.target.checked } : item)),
@@ -2996,16 +3011,48 @@ export default function App() {
                       }
                     />
                     <div style={{ flex: 1, minWidth: 0 }}>
-                      <div className="toolbar-group" style={{ marginBottom: 6 }}>
+                      <div className="toolbar-group" style={{ marginBottom: 6, flexWrap: "wrap" }}>
                         <span className={d.type === "MCQ" ? "tag tag-accent" : "tag tag-success"}>{d.type}</span>
-                        <strong>{d.title}</strong>
+                        <strong>{d.title || "Untitled draft"}</strong>
                         <span className="tag tabular">{d.points} pts</span>
+                        {!isValid && <span className="tag tag-danger">Missing title or prompt</span>}
+                        {!hasCorrect && <span className="tag tag-warning">No correct option marked</span>}
                       </div>
                       <MarkdownText text={d.prompt} />
+                      {d.type === "MCQ" && d.options.length > 0 && (
+                        <div style={{ marginTop: 8, display: "grid", gap: 4 }}>
+                          {d.options.map((opt, oi) => (
+                            <div
+                              key={oi}
+                              style={{
+                                fontSize: 12.5,
+                                padding: "4px 8px",
+                                border: "1px solid var(--border)",
+                                background: opt.is_correct ? "var(--accent-soft)" : "var(--bg-canvas)",
+                                display: "flex",
+                                gap: 8,
+                                alignItems: "baseline",
+                              }}
+                            >
+                              <strong className="mono">{opt.label || String.fromCharCode(65 + oi)}.</strong>
+                              <span style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>{opt.body}</span>
+                              {opt.is_correct && <span className="tag tag-success">Correct</span>}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {d.type === "CODING" && (
+                        <div className="toolbar-group" style={{ marginTop: 6, fontSize: 12, color: "var(--fg-muted)" }}>
+                          <span>{getLang(d.default_language_id).label}</span>
+                          <span>·</span>
+                          <span className="tabular">{d.test_cases.length} test case(s)</span>
+                        </div>
+                      )}
                     </div>
                   </label>
                 </div>
-              ))}
+                );
+              })}
             </>
           )}
         </Modal>
