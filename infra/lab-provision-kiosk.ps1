@@ -15,7 +15,7 @@
   .\lab-provision-kiosk.ps1 -ExamServerIP "192.168.10.5" -DryRun
 
   # Apply lockdown for real (run as Administrator):
-  .\lab-provision-kiosk.ps1 -ExamServerIP "192.168.10.5" -ExamServerPort 8080 -ClientExePath "C:\Program Files\University Assessment Portal\client-desktop.exe"
+  .\lab-provision-kiosk.ps1 -ExamServerIP "192.168.10.5" -ExamServerPort 8080 -ClientExePath "C:\Program Files\client-desktop\client-desktop.exe"
 #>
 [CmdletBinding()]
 param(
@@ -25,7 +25,7 @@ param(
 
   [int]$ExamServerPort = 8080,
   [string]$KioskUser = "Exam_Kiosk",
-  [string]$ClientExePath = "C:\Program Files\University Assessment Portal\client-desktop.exe",
+  [string]$ClientExePath = "C:\Program Files\client-desktop\client-desktop.exe",
   [switch]$DryRun
 )
 
